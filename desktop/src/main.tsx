@@ -1,17 +1,18 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { invoke } from '@tauri-apps/api/core';
 import './style.css';
 import appIconUrl from './assets/app-icon.png';
 import AdminPolicy from './AdminPolicy';
 import AdminAccounts from './AdminAccounts';
+import AttachmentPreview, { Attachment } from './AttachmentPreview';
+import Preferences, { FontSizeMode, ThemeMode } from './Preferences';
 import Usb from './Usb';
 import Contacts from './Contacts';
 import Recipients, { Contact } from './Recipients';
 import { Identity, IdentitySettingRow, IdentityWorkspace, shortId } from './Identity';
 import { HelpButton, HelpModal, HelpTopic } from './HelpModal';
 
-type Attachment = { filename: string; mime_type: string; size_bytes: number; data_b64: string };
 type Kind = 'DIRECT' | 'PUBLIC';
 type Draft = {
   kind?: Kind;
@@ -33,7 +34,7 @@ type Mail = {
   owner: string;
   html: string;
   is_read?: boolean;
-  body: { subject: string; attachments: Attachment[] };
+  body: { subject: string; body_markdown?: string; attachments: Attachment[] };
   delivery: null | { expires: number; recipients: [string, boolean, boolean][] };
 };
 type Counts = {
@@ -100,13 +101,38 @@ function Delivery({ mail, resolve }: { mail: Mail; resolve: (fp: string, fallbac
   );
 }
 
-function Login({ onLogin }: { onLogin: (name: string) => void }) {
+function passwordStrength(pw: string): { level: 'weak' | 'fair' | 'strong'; label: string; pct: number } {
+  if (!pw || pw.length < 8 || new Set(pw).size < 2) {
+    return { level: 'weak', label: '弱（至少 8 位）', pct: pw ? 30 : 0 };
+  }
+  let score = 1;
+  if (pw.length >= 12) score++;
+  if (/[a-z]/.test(pw) && /[A-Z]/.test(pw)) score++;
+  if (/\d/.test(pw)) score++;
+  if (/[^a-zA-Z0-9\s]/.test(pw)) score++;
+  if (score >= 4) return { level: 'strong', label: '强', pct: 100 };
+  if (score >= 2) return { level: 'fair', label: '中', pct: 66 };
+  return { level: 'weak', label: '弱（建议混合字母、数字或符号）', pct: 35 };
+}
+
+function Login({
+  theme,
+  lockReason,
+  onToggleTheme,
+  onLogin,
+}: {
+  theme: ThemeMode;
+  lockReason: string;
+  onToggleTheme: () => void;
+  onLogin: (name: string, previousFailures?: number) => void;
+}) {
   const [accounts, setAccounts] = useState<string[]>([]);
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [confirmation, setConfirmation] = useState('');
   const [create, setCreate] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [cooldown, setCooldown] = useState(0);
   const [error, setError] = useState('');
 
   useEffect(() => {
@@ -114,6 +140,38 @@ function Login({ onLogin }: { onLogin: (name: string) => void }) {
       .then(setAccounts)
       .catch(e => setError(String(e)));
   }, []);
+
+  async function refreshCooldown(name: string) {
+    const trimmed = name.trim();
+    if (!trimmed || create) {
+      setCooldown(0);
+      return;
+    }
+    try {
+      setCooldown(await invoke<number>('login_lock_remaining', { username: trimmed }));
+    } catch {
+      // Ignore pre-check error
+    }
+  }
+
+  useEffect(() => {
+    setCooldown(0);
+    if (create) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      refreshCooldown(username);
+    }, 120);
+    return () => clearTimeout(timer);
+  }, [username, create]);
+
+  useEffect(() => {
+    if (cooldown <= 0) return;
+    const t = setInterval(() => {
+      setCooldown(c => (c > 1 ? c - 1 : 0));
+    }, 1000);
+    return () => clearInterval(t);
+  }, [cooldown > 0]);
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
@@ -124,30 +182,63 @@ function Login({ onLogin }: { onLogin: (name: string) => void }) {
     }
     setBusy(true);
     try {
-      await invoke(create ? 'create_account' : 'login', {
-        username: username.trim(),
-        password,
-        confirmation,
-      });
-      onLogin(username.trim());
+      if (create) {
+        await invoke('create_account', {
+          username: username.trim(),
+          password,
+          confirmation,
+        });
+        onLogin(username.trim(), 0);
+      } else {
+        const res = await invoke<{ previous_failures?: number }>('login', {
+          username: username.trim(),
+          password,
+        });
+        onLogin(username.trim(), res?.previous_failures || 0);
+      }
     } catch (e) {
-      setError(String(e));
+      const msg = String(e);
+      setError(msg);
+      if (!create) {
+        await refreshCooldown(username);
+      }
     } finally {
       setBusy(false);
     }
   }
 
+  const strength = passwordStrength(password);
+
   return (
     <main className="login">
+      <button
+        type="button"
+        className="secondary login-theme-btn"
+        data-label="切换主题"
+        onClick={onToggleTheme}
+      >
+        {theme === 'dark' ? '☀️ 浅色模式' : '🌙 夜晚模式'}
+      </button>
       <form className="login-card" onSubmit={submit}>
         <div className="login-brand">
           <img className="login-icon" src={appIconUrl} alt="萤火之光" />
           <h1>萤火之光</h1>
           <p className="subtitle">{create ? '创建本地账号' : '登录本地账号'}</p>
         </div>
+        {lockReason && !create && (
+          <div className="login-notice" role="status">
+            {lockReason}
+          </div>
+        )}
         <label>
           账号
-          <input required list="accounts" value={username} onChange={e => setUsername(e.target.value)} />
+          <input
+            required
+            list="accounts"
+            value={username}
+            onChange={e => setUsername(e.target.value)}
+            onBlur={() => refreshCooldown(username)}
+          />
         </label>
         <datalist id="accounts">
           {accounts.map(x => (
@@ -159,6 +250,17 @@ function Login({ onLogin }: { onLogin: (name: string) => void }) {
           <input required type="password" value={password} onChange={e => setPassword(e.target.value)} />
         </label>
         {create && (
+          <div className="pw-meter">
+            <div className="pw-track">
+              <div className={`pw-bar ${strength.level}`} style={{ width: `${strength.pct}%` }} />
+            </div>
+            <div className="pw-meta">
+              <span>口令强度：{strength.label}</span>
+              <span>离线不可找回</span>
+            </div>
+          </div>
+        )}
+        {create && (
           <label>
             确认密码
             <input
@@ -169,13 +271,18 @@ function Login({ onLogin }: { onLogin: (name: string) => void }) {
             />
           </label>
         )}
+        {!create && cooldown > 0 && (
+          <div className="login-cooldown" role="status">
+            密码错误次数过多，请等待 <b>{cooldown}</b> 秒后再试
+          </div>
+        )}
         {error && (
           <p className="error" role="alert">
             {error}
           </p>
         )}
-        <button className="primary" disabled={busy}>
-          {create ? '确认创建' : '登录'}
+        <button className="primary" data-label={create ? '确认创建' : '登录'} disabled={busy || (!create && cooldown > 0)}>
+          {create ? '确认创建' : cooldown > 0 ? `登录（冷却 ${cooldown}s）` : '登录'}
         </button>
         <button
           type="button"
@@ -184,6 +291,7 @@ function Login({ onLogin }: { onLogin: (name: string) => void }) {
           onClick={() => {
             setCreate(!create);
             setError('');
+            setCooldown(0);
             setConfirmation('');
             setPassword('');
           }}
@@ -209,13 +317,38 @@ async function attachment(file: File): Promise<Attachment> {
   };
 }
 
-function Mailbox({ account, onLock }: { account: string; onLock: () => void }) {
+function Mailbox({
+  account,
+  previousFailures,
+  theme,
+  fontSize,
+  autoLockMinutes,
+  dataDir,
+  onChangeTheme,
+  onChangeFontSize,
+  onChangeAutoLock,
+  onLock,
+}: {
+  account: string;
+  previousFailures: number;
+  theme: ThemeMode;
+  fontSize: FontSizeMode;
+  autoLockMinutes: number;
+  dataDir: string;
+  onChangeTheme: (next: ThemeMode) => void;
+  onChangeFontSize: (next: FontSizeMode) => void;
+  onChangeAutoLock: (minutes: number) => void;
+  onLock: (reason?: string) => void;
+}) {
   const [folder, setFolder] = useState('INBOX');
   const [messages, setMessages] = useState<Mail[]>([]);
   const [selected, setSelected] = useState<Mail | null>(null);
   const [error, setError] = useState('');
   const [toast, setToast] = useState('');
   const [helpTopic, setHelpTopic] = useState<HelpTopic | null>(null);
+  const editorRef = useRef<HTMLTextAreaElement | null>(null);
+  const lastActivityRef = useRef<number>(Date.now());
+  const autoLockFiredRef = useRef(false);
 
   const [ids, setIds] = useState<Identity[]>([]);
   const [hasUnbacked, setHasUnbacked] = useState(false);
@@ -260,9 +393,49 @@ function Mailbox({ account, onLock }: { account: string; onLock: () => void }) {
 
   useEffect(() => {
     if (!toast) return;
-    const t = setTimeout(() => setToast(''), 2800);
+    const t = setTimeout(() => setToast(''), 3200);
     return () => clearTimeout(t);
   }, [toast]);
+
+  useEffect(() => {
+    if (previousFailures >= 3) {
+      setToast(`安全提醒：本次登录前检测到 ${previousFailures} 次失败的登录尝试`);
+    }
+  }, [previousFailures]);
+
+  useEffect(() => {
+    lastActivityRef.current = Date.now();
+    autoLockFiredRef.current = false;
+    if (autoLockMinutes <= 0) return;
+
+    let lastRecorded = Date.now();
+    const markActive = () => {
+      const now = Date.now();
+      if (now - lastRecorded > 1000) {
+        lastRecorded = now;
+        lastActivityRef.current = now;
+      }
+    };
+    const events = ['mousemove', 'mousedown', 'keydown', 'wheel', 'touchstart', 'pointerdown'] as const;
+    for (const ev of events) {
+      window.addEventListener(ev, markActive, { passive: true });
+    }
+    const timer = setInterval(() => {
+      if (autoLockFiredRef.current) return;
+      if (Date.now() - lastActivityRef.current >= autoLockMinutes * 60_000) {
+        autoLockFiredRef.current = true;
+        invoke('lock_account')
+          .catch(() => {})
+          .finally(() => onLock(`因连续 ${autoLockMinutes} 分钟无操作，账号已自动锁定`));
+      }
+    }, 5000);
+    return () => {
+      for (const ev of events) {
+        window.removeEventListener(ev, markActive);
+      }
+      clearInterval(timer);
+    };
+  }, [autoLockMinutes, onLock]);
 
   function go(value: string) {
     setConfirmDelete(false);
@@ -372,16 +545,60 @@ function Mailbox({ account, onLock }: { account: string; onLock: () => void }) {
     return <span className="badge badge-muted">未入联系人</span>;
   }
 
-  function compose(to: Identity | null = null, title = '', parent: string | null = null, mode: Kind = 'DIRECT') {
+  function compose(
+    to: Identity | null = null,
+    title = '',
+    parent: string | null = null,
+    mode: Kind = 'DIRECT',
+    initialText = '',
+  ) {
     setDraftId('');
     setKind(mode);
     setChosen(to ? [to] : []);
     setSubject(title);
-    setText('');
+    setText(initialText);
     setFiles([]);
     setSavedFiles([]);
     setReply(parent);
     go('compose');
+    requestAnimationFrame(() => {
+      const el = editorRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(0, 0);
+        el.scrollTop = 0;
+      }
+    });
+  }
+
+  function replyTo(mail: Mail) {
+    if (!mail.sender) return;
+    const rawTitle = mail.body.subject || '无主题';
+    const replyTitle = rawTitle.startsWith('回复：') ? rawTitle : `回复：${rawTitle}`;
+    const senderInfo = resolveParty(mail.sender.pk_fp, mail.sender.nickname);
+    const senderLabel = `${senderInfo.name} (${shortId(mail.sender.pk_fp)})`;
+    const recipientLabel =
+      mail.kind === 'PUBLIC'
+        ? 'Public'
+        : mail.recipients.map(r => `${resolveParty(r.pk_fp, r.nickname).name} (${shortId(r.pk_fp)})`).join('、') ||
+          '本机收件身份';
+    const rawBody = (mail.body.body_markdown || '').trim();
+    const quotedLines = (rawBody ? rawBody.split(/\r?\n/) : ['（原邮件无文本正文）'])
+      .map(line => `> ${line}`)
+      .join('\n');
+    const historyBlock = [
+      '',
+      '',
+      '---',
+      '> **原始邮件**',
+      `> **发件人**：${senderLabel}`,
+      `> **发送时间**：${time(mail.sent)}`,
+      `> **收件人**：${recipientLabel}`,
+      `> **主题**：${rawTitle}`,
+      '>',
+      quotedLines,
+    ].join('\n');
+    compose(mail.sender, replyTitle, mail.id, 'DIRECT', historyBlock);
   }
 
   const recipient = chosen.map(id => JSON.stringify(id)).join('\n');
@@ -616,6 +833,15 @@ function Mailbox({ account, onLock }: { account: string; onLock: () => void }) {
           <button
             type="button"
             className="secondary"
+            data-label="切换主题"
+            title="切换浅色 / 夜晚模式"
+            onClick={() => onChangeTheme(theme === 'dark' ? 'light' : 'dark')}
+          >
+            {theme === 'dark' ? '☀️ 浅色' : '🌙 夜晚'}
+          </button>
+          <button
+            type="button"
+            className="secondary"
             data-label="锁定账号"
             onClick={() =>
               run(async () => {
@@ -723,6 +949,14 @@ function Mailbox({ account, onLock }: { account: string; onLock: () => void }) {
             >
               传递报告
             </button>
+            <button
+              type="button"
+              data-label="显示与安全设置"
+              className={`nav-btn ${panel === 'prefs' ? 'chosen' : ''}`}
+              onClick={() => go('prefs')}
+            >
+              显示与安全设置
+            </button>
             {admin && (
               <button
                 type="button"
@@ -747,6 +981,11 @@ function Mailbox({ account, onLock }: { account: string; onLock: () => void }) {
               <h2>{folders[folder]}</h2>
               <span>{visibleMessages.length} 封</span>
             </div>
+            {folder === 'OUTBOX' && (
+              <p className="muted" style={{ margin: '0 0 8px', fontSize: '0.8rem', lineHeight: 1.35 }}>
+                尚未同步写入 U 盘的私信，插盘双向同步后自动移出
+              </p>
+            )}
             <input
               aria-label="搜索邮件"
               placeholder="搜索主题、备注、发/收件人或短 ID"
@@ -788,7 +1027,7 @@ function Mailbox({ account, onLock }: { account: string; onLock: () => void }) {
                       {unread && <span className="unread-dot" />}
                       <span className="ellipsis">{personLine}</span>
                       {!isSentView && senderInfo?.verified === true && (
-                        <span style={{ color: '#17683e', fontSize: 11 }} title="已当面核验">
+                        <span style={{ color: 'var(--ff-verified-text)', fontSize: '0.82rem' }} title="已当面核验">
                           ✓
                         </span>
                       )}
@@ -955,13 +1194,23 @@ function Mailbox({ account, onLock }: { account: string; onLock: () => void }) {
                 <div className="card-box">
                   {!reportRows.length && <p className="muted" style={{ margin: 0 }}>暂无同步流水</p>}
                   {reportRows.map(([t, note], i) => (
-                    <p key={i} style={{ margin: '8px 0', borderBottom: '1px solid #edf3ef', paddingBottom: 8 }}>
+                    <p key={i} className="report-log-row">
                       <span className="muted">{new Date(t * 1000).toLocaleString()}</span> · {note}
                     </p>
                   ))}
                 </div>
               )}
             </div>
+          ) : panel === 'prefs' ? (
+            <Preferences
+              theme={theme}
+              fontSize={fontSize}
+              autoLockMinutes={autoLockMinutes}
+              dataDir={dataDir}
+              onChangeTheme={onChangeTheme}
+              onChangeFontSize={onChangeFontSize}
+              onChangeAutoLock={onChangeAutoLock}
+            />
           ) : panel === 'admin' && admin ? (
             <div className="page-wrap list-stack" style={{ gap: 16 }}>
               <div className="page-header" style={{ marginBottom: 4 }}>
@@ -1029,9 +1278,7 @@ function Mailbox({ account, onLock }: { account: string; onLock: () => void }) {
                 <span className="composer-label">收件人</span>
                 {kind === 'PUBLIC' ? (
                   <div className="public-address">
-                    <span>
-                      <b>Public</b> <span style={{ fontSize: 12 }}>（社区公共广播固定频道，防留空误发）</span>
-                    </span>
+                    <b>Public</b>
                     <span className="badge badge-public">已锁定</span>
                   </div>
                 ) : (
@@ -1057,6 +1304,7 @@ function Mailbox({ account, onLock }: { account: string; onLock: () => void }) {
                   <span>自适应编辑区</span>
                 </div>
                 <textarea
+                  ref={editorRef}
                   aria-label="正文"
                   className="message-editor"
                   placeholder="在此输入邮件正文..."
@@ -1126,7 +1374,7 @@ function Mailbox({ account, onLock }: { account: string; onLock: () => void }) {
                     <button
                       type="button"
                       className="primary"
-                      onClick={() => compose(selected.sender, '回复：' + selected.body.subject, selected.id)}
+                      onClick={() => replyTo(selected)}
                     >
                       回复发件人
                     </button>
@@ -1220,32 +1468,7 @@ function Mailbox({ account, onLock }: { account: string; onLock: () => void }) {
 
               <div className="body" dangerouslySetInnerHTML={{ __html: selected.html }} />
 
-              {selected.body.attachments.length > 0 && (
-                <div className="attachments-section">
-                  <strong style={{ fontSize: 12.5 }} className="muted">
-                    附件（{selected.body.attachments.length}）
-                  </strong>
-                  <div className="attachment-grid">
-                    {selected.body.attachments.map((a, i) => (
-                      <a
-                        key={i}
-                        className="attachment-card"
-                        download={a.filename}
-                        href={
-                          'data:application/octet-stream;base64,' +
-                          a.data_b64.replace(/-/g, '+').replace(/_/g, '/')
-                        }
-                      >
-                        <span>📄</span>
-                        <span>
-                          <strong style={{ display: 'block', fontSize: 13 }}>{a.filename}</strong>
-                          <small className="muted">{a.size_bytes} 字节 · 点击保存</small>
-                        </span>
-                      </a>
-                    ))}
-                  </div>
-                </div>
-              )}
+              <AttachmentPreview attachments={selected.body.attachments} />
             </div>
           ) : (
             <div className="empty">
@@ -1321,10 +1544,102 @@ function Mailbox({ account, onLock }: { account: string; onLock: () => void }) {
 
 function App() {
   const [account, setAccount] = useState('');
+  const [previousFailures, setPreviousFailures] = useState(0);
+  const [lockReason, setLockReason] = useState('');
+  const [theme, setTheme] = useState<ThemeMode>(
+    () => (localStorage.getItem('ff_theme') === 'dark' ? 'dark' : 'light'),
+  );
+  const [fontSize, setFontSize] = useState<FontSizeMode>(() => {
+    const saved = localStorage.getItem('ff_font_size');
+    return saved === 'small' || saved === 'large' ? saved : 'medium';
+  });
+  const [autoLockMinutes, setAutoLockMinutes] = useState(15);
+  const [dataDir, setDataDir] = useState('');
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    localStorage.setItem('ff_theme', theme);
+  }, [theme]);
+
+  useEffect(() => {
+    document.documentElement.dataset.fontSize = fontSize;
+    localStorage.setItem('ff_font_size', fontSize);
+  }, [fontSize]);
+
+  useEffect(() => {
+    invoke<{
+      theme: ThemeMode;
+      font_size: FontSizeMode;
+      auto_lock_minutes: number;
+      data_dir: string;
+    }>('get_ui_prefs')
+      .then(p => {
+        if (p.theme === 'light' || p.theme === 'dark') setTheme(p.theme);
+        if (p.font_size === 'small' || p.font_size === 'medium' || p.font_size === 'large') {
+          setFontSize(p.font_size);
+        }
+        if (typeof p.auto_lock_minutes === 'number') setAutoLockMinutes(p.auto_lock_minutes);
+        if (p.data_dir) setDataDir(p.data_dir);
+      })
+      .catch(() => {});
+  }, []);
+
+  async function updateTheme(next: ThemeMode) {
+    setTheme(next);
+    try {
+      await invoke('save_display_prefs', { theme: next, fontSize });
+    } catch {
+      // Ignore persistence error
+    }
+  }
+
+  async function updateFontSize(next: FontSizeMode) {
+    setFontSize(next);
+    try {
+      await invoke('save_display_prefs', { theme, fontSize: next });
+    } catch {
+      // Ignore persistence error
+    }
+  }
+
+  async function updateAutoLock(minutes: number) {
+    setAutoLockMinutes(minutes);
+    try {
+      await invoke('save_auto_lock', { minutes });
+    } catch {
+      // Ignore persistence error
+    }
+  }
+
   return account ? (
-    <Mailbox key={account} account={account} onLock={() => setAccount('')} />
+    <Mailbox
+      key={account}
+      account={account}
+      previousFailures={previousFailures}
+      theme={theme}
+      fontSize={fontSize}
+      autoLockMinutes={autoLockMinutes}
+      dataDir={dataDir}
+      onChangeTheme={updateTheme}
+      onChangeFontSize={updateFontSize}
+      onChangeAutoLock={updateAutoLock}
+      onLock={reason => {
+        setAccount('');
+        setPreviousFailures(0);
+        setLockReason(reason || '');
+      }}
+    />
   ) : (
-    <Login onLogin={setAccount} />
+    <Login
+      theme={theme}
+      lockReason={lockReason}
+      onToggleTheme={() => updateTheme(theme === 'dark' ? 'light' : 'dark')}
+      onLogin={(name, fails = 0) => {
+        setLockReason('');
+        setPreviousFailures(fails);
+        setAccount(name);
+      }}
+    />
   );
 }
 

@@ -912,6 +912,10 @@ pub fn scan(
     })
 }
 
+pub fn available_space(path: &Path) -> std::io::Result<u64> {
+    fs2::available_space(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

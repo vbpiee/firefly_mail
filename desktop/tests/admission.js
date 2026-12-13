@@ -59,6 +59,14 @@ async function runAcceptance(fixture) {
     step='注册密码确认';
     await click('创建账号');
     await fill('.login input[list]','验收账号');
+    await fill('input[type=password]','12345');
+    await fill('label:last-of-type input','12345');
+    await click('确认创建');
+    await until(()=>q('.error')?.textContent.includes('8 个字符'),'拒绝短密码');
+    await fill('input[type=password]','12345678');
+    await fill('label:last-of-type input','12345678');
+    await click('确认创建');
+    await until(()=>q('.error')?.textContent.includes('弱口令'),'拒绝常见弱口令');
     await fill('input[type=password]','fixture-only');
     await fill('label:last-of-type input','wrong-password');
     await click('确认创建');
@@ -184,6 +192,7 @@ async function runAcceptance(fixture) {
     await denied('send_message',{sender:myId.pk_fp,recipient:'',subject:'',text:'test',kind:'DIRECT'},'私信须选择收件人');
     await click('新建公共邮件');
     if(!q('.public-address')?.textContent.includes('Public')||q('#address-search'))throw Error('公共收件人未固定');
+    if(q('.public-address').textContent.includes('防留空误发'))throw Error('Public 旁仍存在多余括号提示');
     await click('Public 广场');
     const publicRow=await until(()=>q('.list button'),'公共邮件');
     publicRow.click();
@@ -261,6 +270,70 @@ async function runAcceptance(fixture) {
     await until(()=>q('article').innerText.includes('1/1'),'reader 解锁收信后回执到达');
     observed.push('同节点 A→B 锁屏隔离与解锁投递签收、未读转已读通过');
 
+    step='附件预览、回复引用、联系人核验历史与显示安全设置';
+    const toB64Url = arr => btoa(Array.from(arr, b => String.fromCharCode(b)).join('')).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    // Valid 1x1 PNG
+    const pngBytes = new Uint8Array([
+      137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,0,1,0,0,0,1,8,6,0,0,0,31,21,196,137,
+      0,0,0,13,73,68,65,84,120,156,99,96,248,15,4,0,9,251,3,253,167,90,174,104,0,0,0,0,73,69,78,68,174,66,96,130
+    ]);
+    // Valid minimal PCM WAV (RIFF + WAVE)
+    const wavBytes = new Uint8Array([
+      82,73,70,70,44,0,0,0,87,65,86,69,102,109,116,32,16,0,0,0,1,0,1,0,64,31,0,0,64,31,0,0,1,0,8,0,
+      100,97,116,97,8,0,0,0,128,128,128,128,128,128,128,128
+    ]);
+    // Valid MP4 ftyp header (matches protocol.rs video/mp4 magic bytes)
+    const mp4Bytes = new Uint8Array([
+      0,0,0,24,102,116,121,112,105,115,111,109,0,0,2,0,105,115,111,109,105,115,111,50
+    ]);
+    await invoke('send_message',{
+      sender: myId.pk_fp,
+      kind: 'DIRECT',
+      recipient: JSON.stringify(readerId),
+      subject: '多媒体附件与引用核对',
+      text: '正文第一行\n正文第二行',
+      attachments: [
+        { filename: 'photo.png', mime_type: 'image/png', size_bytes: pngBytes.length, data_b64: toB64Url(pngBytes) },
+        { filename: 'voice.wav', mime_type: 'audio/wav', size_bytes: wavBytes.length, data_b64: toB64Url(wavBytes) },
+        { filename: 'clip.mp4', mime_type: 'video/mp4', size_bytes: mp4Bytes.length, data_b64: toB64Url(mp4Bytes) },
+      ],
+    });
+    await click('锁定账号');await login('reader');
+    await click('收件箱');
+    const mediaRow = await until(()=>[...document.querySelectorAll('.list button')].find(b=>b.textContent.includes('多媒体附件与引用核对')),'reader 收到多媒体邮件');
+    mediaRow.click();
+    await until(()=>q('.attachments-section img')?.getAttribute('src')?.startsWith('blob:') && q('.attachments-section audio')?.getAttribute('src')?.startsWith('blob:'),'图片和音频内嵌预览');
+    await click('▶ 播放视频');
+    await until(()=>q('[role=dialog] video')?.getAttribute('src')?.startsWith('blob:'),'弹窗播放视频');
+    await click('关闭');
+    await click('添加发件人为联系人（未核验）');
+    await until(()=>!button('添加发件人为联系人（未核验）') && q('.mail-meta')?.textContent.includes('! 未核验'),'导入发件人为未核验联系人');
+    await click('回复发件人');
+    const draftReplyText = await until(()=>q('.message-editor')?.value,'进入回复编辑页');
+    if(!draftReplyText.includes('原始邮件') || !draftReplyText.includes('正文第一行')) throw Error('回复未带出原邮件历史：'+draftReplyText);
+    await click('联系人与核验');
+    const wordCheck = await until(()=>q('article input[type=checkbox]'),'核对勾选框');
+    wordCheck.click();
+    await click('确认已当面核验');
+    await until(()=>q('article').innerText.includes('已当面核验 · 核验历史') && !q('article input[type=checkbox]'),'已核验隐藏输入框并展示核验历史');
+    await click('取消核验');
+    await click('确认取消核验');
+    await until(()=>q('article input[type=checkbox]') && q('article').innerText.includes('取消核验'),'取消核验后恢复输入框并记录历史');
+    await click('显示与安全设置');
+    await click('🌙 夜晚模式');
+    await click('大');
+    await fill('article select','30');
+    await until(()=>document.documentElement.dataset.theme==='dark' && document.documentElement.dataset.fontSize==='large','应用夜晚模式与大字号');
+    await click('锁定账号');await login('reader');
+    if(document.documentElement.dataset.theme!=='dark' || document.documentElement.dataset.fontSize!=='large') throw Error('主题或字号未持久化');
+    await click('显示与安全设置');
+    if(q('article select')?.value!=='30') throw Error('自动锁屏设置未持久化');
+    await click('☀️ 浅色模式');
+    await click('中（默认）');
+    await fill('article select','15');
+    observed.push('图片/音频内嵌预览与视频弹窗播放、回复带出邮件历史、已核验历史与取消核验、夜晚模式/字号/自动锁屏持久化通过');
+
+    step='助记词/ffkey 备份恢复、个人盘待发队列与登录防爆破';
     await click('锁定账号');await login('验收账号');
     await click('我的身份');
     const [backupTarget]=await invoke('identities');
@@ -291,6 +364,56 @@ async function runAcceptance(fixture) {
     await click('确认恢复身份');
     await until(async()=>(await invoke('identities'))[0]?.pk_fp===backupTarget.pk_fp,'ffkey 恢复一致');
     observed.push('18 词助记词与 .ffkey 加密备份导出、身份删除告警与恢复闭环通过');
+
+    // Re-bind blank USB to restored identity and test personal USB clearing outbox.
+    await click('U盘管理与同步');
+    await pick('blank');
+    const rebindCheck = await until(()=>q('article input[type=checkbox]'),'个人盘绑定框');
+    if(!rebindCheck.checked) rebindCheck.click();
+    await click('保存绑定');
+    await until(()=>q('article pre')?.innerText.includes('已保存'),'个人盘重绑保存');
+    await invoke('send_message',{
+      sender: backupTarget.pk_fp,
+      kind: 'DIRECT',
+      recipient: JSON.stringify(readerId),
+      subject: '个人盘待发测试',
+      text: '同步自己个人盘后应消除待发队列',
+      attachments: [],
+    });
+    await click('待发队列');
+    await until(()=>[...document.querySelectorAll('.list button')].some(b=>b.textContent.includes('个人盘待发测试')),'私信进入待发队列');
+    await click('U盘管理与同步');
+    await pick('blank');
+    await click('双向同步');
+    await until(()=>q('article pre')?.innerText.includes('第'),'个人盘双向同步完成');
+    await click('待发队列');
+    await until(()=>![...document.querySelectorAll('.list button')].some(b=>b.textContent.includes('个人盘待发测试')),'个人盘同步后移出待发队列');
+    observed.push('个人盘同步发信后正确清出待发队列');
+
+    // Brute-force login cooldown test on 验收账号 (isolated from admin).
+    await click('锁定账号');
+    for (let i = 1; i <= 3; i++) {
+      await fill('.login input[list]', '验收账号');
+      await fill('input[type=password]', 'wrong-attempt-' + i);
+      await click('登录');
+      await until(()=>q('.error')?.textContent.includes('账号或密码错误'),'错误尝试 '+i);
+    }
+    await fill('.login input[list]', '验收账号');
+    await fill('input[type=password]', 'wrong-attempt-4');
+    await click('登录');
+    await until(()=>q('.login-cooldown') && button('登录')?.disabled,'第 4 次失败触发 5 秒防爆破冷却');
+    // Verify admin account is unaffected by 验收账号's cooldown.
+    await login('admin');
+    await click('锁定账号');
+    await fill('.login input[list]', '验收账号');
+    await sleep(300);
+    await until(()=>!q('.login-cooldown') && !button('登录')?.disabled,'等待 5 秒冷却结束');
+    await fill('.login input[list]', '验收账号');
+    await fill('input[type=password]', 'fixture-only');
+    await click('登录');
+    await until(()=>button('锁定账号'),'冷却后重新登录');
+    await until(()=>q('.toast')?.textContent.includes('4 次失败'),'登录后弹出异常尝试提醒');
+    observed.push('登录渐进防爆破冷却（隔离账号）及登录后安全提醒通过');
     await invoke('finish_acceptance',{passed:true,observations:observed});
   } catch(error) {
     observed.push(step+' · '+String(error));

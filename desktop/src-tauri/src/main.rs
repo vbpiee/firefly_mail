@@ -1,7 +1,10 @@
 #![cfg_attr(all(not(debug_assertions), target_os = "windows"), windows_subsystem = "windows")]
 
-use firefly_mail::node::{AdmissionPolicy, Node, Session};
+use firefly_mail::node::{validate_new_password, AdmissionPolicy, Node, NodeError, Session};
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::Manager;
 mod usb;
 mod mailbox;
@@ -9,6 +12,12 @@ mod mailbox;
 struct AppState {
     node: Mutex<Node>,
     session: Mutex<Option<Session>>,
+    data_dir: PathBuf,
+    login_cooldowns: Mutex<HashMap<String, Instant>>,
+}
+
+fn unix_now() -> Result<u64, String> {
+    Ok(SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e| e.to_string())?.as_secs())
 }
 
 #[tauri::command]
@@ -16,19 +25,85 @@ fn accounts(state: tauri::State<AppState>) -> Result<Vec<String>, String> {
     state.node.lock().map_err(|e| e.to_string())?.account_names().map_err(|e| e.to_string())
 }
 #[tauri::command]
-fn login(username: String, password: String, state: tauri::State<AppState>) -> Result<(), String> {
-    let mut current = state.session.lock().map_err(|e| e.to_string())?;
-    let node = state.node.lock().map_err(|e| e.to_string())?;
-    let session = node.unlock(&username, &password).map_err(|e| e.to_string())?;
-    node.process_unlocked(&session, std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e|e.to_string())?.as_secs()).map_err(|e|e.to_string())?;
-    *current = Some(session);
-    Ok(())
+fn login_lock_remaining(username: String, state: tauri::State<AppState>) -> Result<u64, String> {
+    let key = username.trim().to_string();
+    if key.is_empty() {
+        return Ok(0);
+    }
+    let mem_rem = {
+        let mut map = state.login_cooldowns.lock().map_err(|e| e.to_string())?;
+        let now = Instant::now();
+        match map.get(&key).copied() {
+            Some(until) if until > now => {
+                let dur = until.duration_since(now);
+                dur.as_secs() + u64::from(dur.subsec_nanos() > 0)
+            }
+            Some(_) => {
+                map.remove(&key);
+                0
+            }
+            None => 0,
+        }
+    };
+    let db_rem = state
+        .node
+        .lock()
+        .map_err(|e| e.to_string())?
+        .login_cooldown_remaining(&key, unix_now()?)
+        .map_err(|e| e.to_string())?;
+    Ok(mem_rem.max(db_rem))
+}
+#[tauri::command]
+fn login(username: String, password: String, state: tauri::State<AppState>) -> Result<serde_json::Value, String> {
+    let key = username.trim().to_string();
+    {
+        let mut map = state.login_cooldowns.lock().map_err(|e| e.to_string())?;
+        let now_inst = Instant::now();
+        if let Some(until) = map.get(&key).copied() {
+            if until > now_inst {
+                let dur = until.duration_since(now_inst);
+                let secs = dur.as_secs() + u64::from(dur.subsec_nanos() > 0);
+                return Err(format!("密码错误次数过多，请等待 {secs} 秒后再试"));
+            }
+            map.remove(&key);
+        }
+    }
+    let now = unix_now()?;
+    let res = {
+        let mut current = state.session.lock().map_err(|e| e.to_string())?;
+        let node = state.node.lock().map_err(|e| e.to_string())?;
+        match node.unlock_guarded(&key, &password, now) {
+            Ok((session, previous_failures)) => {
+                node.process_unlocked(&session, now).map_err(|e| e.to_string())?;
+                *current = Some(session);
+                Ok(previous_failures)
+            }
+            Err(e) => Err(e),
+        }
+    };
+    match res {
+        Ok(previous_failures) => {
+            if let Ok(mut map) = state.login_cooldowns.lock() {
+                map.remove(&key);
+            }
+            Ok(serde_json::json!({"previous_failures": previous_failures}))
+        }
+        Err(NodeError::Locked(secs)) => {
+            if let Ok(mut map) = state.login_cooldowns.lock() {
+                map.insert(key, Instant::now() + Duration::from_secs(secs));
+            }
+            Err(format!("密码错误次数过多，请等待 {secs} 秒后再试"))
+        }
+        Err(NodeError::Authentication) => Err("账号或密码错误".into()),
+        Err(e) => Err(e.to_string()),
+    }
 }
 #[tauri::command]
 fn create_account(username: String, password: String, confirmation: String, state: tauri::State<AppState>) -> Result<(), String> {
+    if password != confirmation {return Err("两次输入的密码不一致".into())}
+    validate_new_password(&username, &password).map_err(|e| e.to_string())?;
     let mut current = state.session.lock().map_err(|e| e.to_string())?;
     let node = state.node.lock().map_err(|e| e.to_string())?;
-    if password != confirmation {return Err("两次输入的密码不一致".into())}
     let session = node.create_account(&username, &username, &password).map_err(|e|e.to_string())?;
     *current = Some(session);
     Ok(())
@@ -139,7 +214,8 @@ fn usb_inspect(path: String, state: tauri::State<AppState>) -> Result<serde_json
     let node = state.node.lock().map_err(|e|e.to_string())?;
     if !found.read_only {node.remember_volume(&found).map_err(|e|e.to_string())?;}
     let owner = node.usb_owner_secret(session.as_ref().ok_or("账号已锁定")?, &found.config.usb_uuid).map(zeroize::Zeroizing::new).is_ok();
-    Ok(serde_json::json!({"owner":owner,"type":found.config.usb_type,"uuid":found.config.usb_uuid,"bound":found.config.bound_mail_fps,"generation":found.commit.generation,"read_only":found.read_only}))
+    let free_bytes = firefly_mail::media::available_space(std::path::Path::new(&path)).ok();
+    Ok(serde_json::json!({"owner":owner,"type":found.config.usb_type,"uuid":found.config.usb_uuid,"bound":found.config.bound_mail_fps,"generation":found.commit.generation,"read_only":found.read_only,"free_bytes":free_bytes}))
 }
 #[tauri::command]
 fn usb_receive(path: String, uuid: Option<String>, state: tauri::State<AppState>) -> Result<String,String> {
@@ -237,6 +313,40 @@ fn set_account_admin(username: String, enabled: bool, state: tauri::State<AppSta
     node.set_account_admin(session.as_ref().ok_or("账号已锁定")?, &username, enabled).map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+fn get_ui_prefs(state: tauri::State<AppState>) -> Result<serde_json::Value, String> {
+    let prefs = state
+        .node
+        .lock()
+        .map_err(|e| e.to_string())?
+        .ui_preferences()
+        .map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({
+        "theme": prefs.theme,
+        "font_size": prefs.font_size,
+        "auto_lock_minutes": prefs.auto_lock_minutes,
+        "data_dir": state.data_dir.to_string_lossy(),
+    }))
+}
+
+#[tauri::command]
+fn save_display_prefs(theme: String, font_size: String, state: tauri::State<AppState>) -> Result<(), String> {
+    state
+        .node
+        .lock()
+        .map_err(|e| e.to_string())?
+        .set_display_preferences(&theme, &font_size)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn save_auto_lock(minutes: u64, state: tauri::State<AppState>) -> Result<(), String> {
+    let session = state.session.lock().map_err(|e| e.to_string())?;
+    let node = state.node.lock().map_err(|e| e.to_string())?;
+    node.set_auto_lock_minutes(session.as_ref().ok_or("账号已锁定")?, minutes)
+        .map_err(|e| e.to_string())
+}
+
 #[cfg(feature = "gui-acceptance")]
 mod gui_acceptance;
 fn main() {
@@ -251,13 +361,18 @@ fn main() {
             let path = app.path().app_data_dir()?;
             std::fs::create_dir_all(&path)?;
             let node = Node::open(path.join("firefly.sqlite"))?;
-            app.manage(AppState { node: Mutex::new(node), session: Mutex::new(None) });
+            app.manage(AppState {
+                node: Mutex::new(node),
+                session: Mutex::new(None),
+                data_dir: path,
+                login_cooldowns: Mutex::new(HashMap::new()),
+            });
             Ok(())
         })
         ;
     macro_rules! commands {
         ($($extra:path),*) => {
-            tauri::generate_handler![mailbox::import_contact, mailbox::delete_contact, mailbox::mark_read, mailbox::folder_counts, mailbox::export_mnemonic, mailbox::mark_backed_up, mailbox::export_ffkey, mailbox::restore_mnemonic, mailbox::restore_ffkey, mailbox::delete_identity, mailbox::identity_settings, mailbox::set_identity_active, mailbox::contact_list, mailbox::save_contact, mailbox::decode_card, mailbox::draft_list, mailbox::save_draft, mailbox::delete_draft, mailbox::delete_mail, usb::export_distribution, usb::choose_folder, usb::usb_location, usb::usb_init, usb::usb_bind, accounts, login, create_account, lock_account, archives, identities, new_identity, send_message, usb_inspect, usb_receive, reports, admin_status, usb_sync, authorize_core, set_role, get_role, get_policy, save_policy, managed_accounts, set_account_admin, $($extra),*]
+            tauri::generate_handler![mailbox::import_contact, mailbox::delete_contact, mailbox::unverify_contact, mailbox::contact_verify_history, mailbox::mark_read, mailbox::folder_counts, mailbox::export_mnemonic, mailbox::mark_backed_up, mailbox::export_ffkey, mailbox::restore_mnemonic, mailbox::restore_ffkey, mailbox::delete_identity, mailbox::identity_settings, mailbox::set_identity_active, mailbox::contact_list, mailbox::save_contact, mailbox::decode_card, mailbox::draft_list, mailbox::save_draft, mailbox::delete_draft, mailbox::delete_mail, usb::export_distribution, usb::choose_folder, usb::usb_location, usb::usb_init, usb::usb_bind, accounts, login_lock_remaining, login, create_account, lock_account, get_ui_prefs, save_display_prefs, save_auto_lock, archives, identities, new_identity, send_message, usb_inspect, usb_receive, reports, admin_status, usb_sync, authorize_core, set_role, get_role, get_policy, save_policy, managed_accounts, set_account_admin, $($extra),*]
         }
     }
     #[cfg(feature = "gui-acceptance")]

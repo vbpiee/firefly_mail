@@ -317,7 +317,7 @@ export function IdentityWorkspace({
                   alignItems: 'center',
                   justifyContent: 'space-between',
                   paddingTop: 8,
-                  borderTop: '1px solid #e4ede7',
+                  borderTop: '1px solid var(--ff-border)',
                 }}
                 onClick={e => e.stopPropagation()}
               >

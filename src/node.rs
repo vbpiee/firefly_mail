@@ -1,10 +1,11 @@
 //! Local durable node state. Private material is encrypted before it reaches SQLite.
 mod policy;
 mod desktop;
+pub use desktop::{ContactVerificationEvent, UiPreferences};
 pub use policy::{AdmissionPolicy, ImportReport};
 use argon2::{
     password_hash::{rand_core::OsRng, SaltString},
-    Argon2, PasswordHash, PasswordHasher, PasswordVerifier,
+    Algorithm, Argon2, Params, PasswordHash, PasswordHasher, PasswordVerifier, Version,
 };
 use chacha20poly1305::{
     aead::{rand_core::RngCore, Aead, KeyInit, OsRng as AeadRng},
@@ -25,6 +26,8 @@ pub enum NodeError {
     Denied(&'static str),
     #[error("authentication failed")]
     Authentication,
+    #[error("密码错误次数过多，请等待 {0} 秒后再试")]
+    Locked(u64),
     #[error("cryptographic operation failed")]
     Crypto,
     #[error("invalid data: {0}")]
@@ -72,12 +75,95 @@ fn unseal(key: &[u8; 32], ciphertext: &[u8]) -> Result<Vec<u8>> {
         .decrypt(XNonce::from_slice(&ciphertext[..24]), &ciphertext[24..])
         .map_err(|_| NodeError::Crypto)
 }
+const STRONG_ARGON2_M_KIB: u32 = 65536;
+const STRONG_ARGON2_T: u32 = 3;
+const STRONG_ARGON2_P: u32 = 1;
+const MAX_LOGIN_COOLDOWN_SECS: u64 = 900;
+
+fn strong_argon2() -> Result<Argon2<'static>> {
+    let params = Params::new(STRONG_ARGON2_M_KIB, STRONG_ARGON2_T, STRONG_ARGON2_P, None)
+        .map_err(|_| NodeError::Crypto)?;
+    Ok(Argon2::new(Algorithm::Argon2id, Version::V0x13, params))
+}
+
 fn password_key(password: &str, salt: &[u8]) -> Result<[u8; 32]> {
     let mut key = [0u8; 32];
     Argon2::default()
         .hash_password_into(password.as_bytes(), salt, &mut key)
         .map_err(|_| NodeError::Crypto)?;
     Ok(key)
+}
+
+fn account_password_key(
+    password: &str,
+    salt: &[u8],
+    kdf: Option<(u32, u32, u32)>,
+) -> Result<[u8; 32]> {
+    let mut key = [0u8; 32];
+    match kdf {
+        Some((m, t, p)) => {
+            let params = Params::new(m, t, p, None).map_err(|_| NodeError::Crypto)?;
+            Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+                .hash_password_into(password.as_bytes(), salt, &mut key)
+                .map_err(|_| NodeError::Crypto)?;
+        }
+        None => {
+            Argon2::default()
+                .hash_password_into(password.as_bytes(), salt, &mut key)
+                .map_err(|_| NodeError::Crypto)?;
+        }
+    }
+    Ok(key)
+}
+
+/// Validate password complexity when creating a desktop local account.
+pub fn validate_new_password(username: &str, password: &str) -> Result<()> {
+    let trimmed = password.trim();
+    if password.chars().count() < 8 {
+        return Err(NodeError::Invalid("密码至少需要 8 个字符".into()));
+    }
+    if !username.trim().is_empty() && trimmed.eq_ignore_ascii_case(username.trim()) {
+        return Err(NodeError::Invalid("密码不能与账号名相同".into()));
+    }
+    let mut unique = std::collections::HashSet::new();
+    for ch in password.chars() {
+        unique.insert(ch);
+    }
+    if unique.len() < 2 {
+        return Err(NodeError::Invalid("密码过于简单，不能全部使用相同字符".into()));
+    }
+    const WEAK: &[&str] = &[
+        "12345678",
+        "123456789",
+        "1234567890",
+        "87654321",
+        "00000000",
+        "11111111",
+        "password",
+        "password1",
+        "password123",
+        "qwertyui",
+        "qwerty123",
+        "abc12345",
+        "admin123",
+        "firefly123",
+    ];
+    let lower = trimmed.to_ascii_lowercase();
+    if WEAK.contains(&lower.as_str()) {
+        return Err(NodeError::Invalid("该密码属于常见弱口令，请更换更复杂的密码".into()));
+    }
+    Ok(())
+}
+
+fn login_cooldown_for_failures(failed_count: u64) -> u64 {
+    match failed_count {
+        0..=3 => 0,
+        4 => 5,
+        5 => 15,
+        6 => 60,
+        7 => 300,
+        _ => MAX_LOGIN_COOLDOWN_SECS,
+    }
 }
 
 pub struct Node {
@@ -125,7 +211,11 @@ CREATE TABLE IF NOT EXISTS desktop_reports(account_id TEXT NOT NULL, at_time INT
 CREATE TABLE IF NOT EXISTS owned_usb(usb_uuid TEXT PRIMARY KEY, account_id TEXT NOT NULL REFERENCES local_accounts(account_id), wrapped_owner_sk BLOB NOT NULL, UNIQUE(usb_uuid,account_id));
 CREATE TABLE IF NOT EXISTS usb_members(usb_uuid TEXT NOT NULL, account_id TEXT NOT NULL, pk_fp TEXT NOT NULL, PRIMARY KEY(usb_uuid,pk_fp), FOREIGN KEY(usb_uuid,account_id) REFERENCES owned_usb(usb_uuid,account_id), FOREIGN KEY(account_id,pk_fp) REFERENCES identities(account_id,pk_fp));
 CREATE TABLE IF NOT EXISTS account_read_state(account_id TEXT NOT NULL, mail_id TEXT NOT NULL, owner_fp TEXT NOT NULL, origin TEXT NOT NULL, PRIMARY KEY(account_id,mail_id,owner_fp,origin));
-CREATE TABLE IF NOT EXISTS identity_backups(account_id TEXT NOT NULL, pk_fp TEXT NOT NULL, encrypted_seed BLOB, backed_up INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(account_id,pk_fp), FOREIGN KEY(account_id,pk_fp) REFERENCES identities(account_id,pk_fp) ON DELETE CASCADE);")?;
+CREATE TABLE IF NOT EXISTS identity_backups(account_id TEXT NOT NULL, pk_fp TEXT NOT NULL, encrypted_seed BLOB, backed_up INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(account_id,pk_fp), FOREIGN KEY(account_id,pk_fp) REFERENCES identities(account_id,pk_fp) ON DELETE CASCADE);
+CREATE TABLE IF NOT EXISTS contact_verification_history(id INTEGER PRIMARY KEY AUTOINCREMENT, account_id TEXT NOT NULL, fp TEXT NOT NULL, action TEXT NOT NULL, method TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', at_time INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_contact_verify_hist ON contact_verification_history(account_id, fp, id DESC);
+CREATE TABLE IF NOT EXISTS login_attempts(username TEXT PRIMARY KEY, failed_count INTEGER NOT NULL DEFAULT 0, locked_until INTEGER NOT NULL DEFAULT 0, last_failed_at INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS account_kdf_params(account_id TEXT PRIMARY KEY REFERENCES local_accounts(account_id) ON DELETE CASCADE, m_cost INTEGER NOT NULL, t_cost INTEGER NOT NULL, p_cost INTEGER NOT NULL);")?;
         Ok(Self { db })
     }
     pub fn create_account(
@@ -137,8 +227,9 @@ CREATE TABLE IF NOT EXISTS identity_backups(account_id TEXT NOT NULL, pk_fp TEXT
         if account_id.is_empty() || username.is_empty() || password.is_empty() {
             return Err(NodeError::Invalid("empty account fields".into()));
         }
+        let argon2 = strong_argon2()?;
         let salt = SaltString::generate(&mut OsRng);
-        let hash = Argon2::default()
+        let hash = argon2
             .hash_password(password.as_bytes(), &salt)
             .map_err(|_| NodeError::Crypto)?
             .to_string();
@@ -146,13 +237,21 @@ CREATE TABLE IF NOT EXISTS identity_backups(account_id TEXT NOT NULL, pk_fp TEXT
         AeadRng.fill_bytes(&mut kdf_salt);
         let mut master = [0u8; 32];
         AeadRng.fill_bytes(&mut master);
-        let mut wrapping = password_key(password, &kdf_salt)?;
+        let mut wrapping = account_password_key(
+            password,
+            &kdf_salt,
+            Some((STRONG_ARGON2_M_KIB, STRONG_ARGON2_T, STRONG_ARGON2_P)),
+        )?;
         let wrapped = seal(&wrapping, &master)?;
         wrapping.zeroize();
         let tx = self.db.unchecked_transaction()?;
         tx.execute(
             "INSERT INTO local_accounts VALUES (?1,?2,?3,?4,?5)",
             params![account_id, username, hash, kdf_salt.as_slice(), wrapped],
+        )?;
+        tx.execute(
+            "INSERT INTO account_kdf_params VALUES(?1,?2,?3,?4)",
+            params![account_id, STRONG_ARGON2_M_KIB, STRONG_ARGON2_T, STRONG_ARGON2_P],
         )?;
         tx.execute("INSERT OR IGNORE INTO initial_admin VALUES(1,?1)", [account_id])?;
         tx.execute("INSERT OR IGNORE INTO desktop_admin SELECT account_id FROM initial_admin", [])?;
@@ -169,16 +268,155 @@ CREATE TABLE IF NOT EXISTS identity_backups(account_id TEXT NOT NULL, pk_fp TEXT
         Argon2::default()
             .verify_password(password.as_bytes(), &parsed)
             .map_err(|_| NodeError::Authentication)?;
-        let mut key = password_key(password, &salt)?;
+        let kdf: Option<(u32, u32, u32)> = self
+            .db
+            .query_row(
+                "SELECT m_cost,t_cost,p_cost FROM account_kdf_params WHERE account_id=?1",
+                [&account_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let mut key = account_password_key(password, &salt, kdf)?;
         let decrypted = unseal(&key, &wrapped);
         key.zeroize();
         let mut bytes = decrypted.map_err(|_| NodeError::Authentication)?;
-        let master = bytes
+        let master: [u8; 32] = bytes
             .as_slice()
             .try_into()
             .map_err(|_| NodeError::Authentication)?;
         bytes.zeroize();
+        if kdf != Some((STRONG_ARGON2_M_KIB, STRONG_ARGON2_T, STRONG_ARGON2_P)) {
+            if let Ok(strong) = strong_argon2() {
+                let new_salt_str = SaltString::generate(&mut OsRng);
+                if let Ok(new_hash) = strong.hash_password(password.as_bytes(), &new_salt_str) {
+                    let mut new_kdf_salt = [0u8; 16];
+                    AeadRng.fill_bytes(&mut new_kdf_salt);
+                    if let Ok(mut new_wrap) = account_password_key(
+                        password,
+                        &new_kdf_salt,
+                        Some((STRONG_ARGON2_M_KIB, STRONG_ARGON2_T, STRONG_ARGON2_P)),
+                    ) {
+                        if let Ok(new_wrapped) = seal(&new_wrap, &master) {
+                            let tx = self.db.unchecked_transaction()?;
+                            tx.execute(
+                                "UPDATE local_accounts SET password_hash=?1,kdf_salt=?2,wrapped_master_key=?3 WHERE account_id=?4",
+                                params![new_hash.to_string(), new_kdf_salt.as_slice(), new_wrapped, account_id],
+                            )?;
+                            tx.execute(
+                                "INSERT OR REPLACE INTO account_kdf_params VALUES(?1,?2,?3,?4)",
+                                params![account_id, STRONG_ARGON2_M_KIB, STRONG_ARGON2_T, STRONG_ARGON2_P],
+                            )?;
+                            tx.commit()?;
+                        }
+                        new_wrap.zeroize();
+                    }
+                }
+            }
+        }
         Ok(Session { account_id, master })
+    }
+
+    /// Return active brute-force cooldown remaining in seconds, clamping rollback anomalies.
+    pub fn login_cooldown_remaining(&self, username: &str, now: u64) -> Result<u64> {
+        let user = username.trim();
+        if user.is_empty() {
+            return Ok(0);
+        }
+        let locked_until: Option<u64> = self
+            .db
+            .query_row(
+                "SELECT locked_until FROM login_attempts WHERE username=?1",
+                [user],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(until) = locked_until else {
+            return Ok(0);
+        };
+        if until <= now {
+            return Ok(0);
+        }
+        let remaining = until - now;
+        if remaining > MAX_LOGIN_COOLDOWN_SECS {
+            let clamped = now.saturating_add(MAX_LOGIN_COOLDOWN_SECS);
+            self.db.execute(
+                "UPDATE login_attempts SET locked_until=?1 WHERE username=?2",
+                params![clamped, user],
+            )?;
+            return Ok(MAX_LOGIN_COOLDOWN_SECS);
+        }
+        Ok(remaining)
+    }
+
+    /// Unlock an account with persistent per-username exponential backoff and audit warning.
+    pub fn unlock_guarded(&self, username: &str, password: &str, now: u64) -> Result<(Session, u64)> {
+        let user = username.trim();
+        if user.is_empty() {
+            return Err(NodeError::Authentication);
+        }
+        let rem = self.login_cooldown_remaining(user, now)?;
+        if rem > 0 {
+            return Err(NodeError::Locked(rem));
+        }
+        match self.unlock(user, password) {
+            Ok(session) => {
+                let prior_failures: u64 = self
+                    .db
+                    .query_row(
+                        "SELECT failed_count FROM login_attempts WHERE username=?1",
+                        [user],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .unwrap_or(0);
+                let tx = self.db.unchecked_transaction()?;
+                tx.execute("DELETE FROM login_attempts WHERE username=?1", [user])?;
+                tx.execute(
+                    "DELETE FROM login_attempts WHERE last_failed_at<?1",
+                    [now.saturating_sub(86400)],
+                )?;
+                tx.commit()?;
+                if prior_failures >= 3 {
+                    let _ = self.save_report(
+                        &session,
+                        now,
+                        &format!("安全提醒：本次登录前检测到 {prior_failures} 次失败的登录尝试"),
+                    );
+                }
+                Ok((session, prior_failures))
+            }
+            Err(NodeError::Authentication) => {
+                let prior_failures: u64 = self
+                    .db
+                    .query_row(
+                        "SELECT failed_count FROM login_attempts WHERE username=?1",
+                        [user],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .unwrap_or(0);
+                let next_count = prior_failures.saturating_add(1);
+                let cooldown = login_cooldown_for_failures(next_count);
+                let locked_until = now.saturating_add(cooldown);
+                let tx = self.db.unchecked_transaction()?;
+                tx.execute(
+                    "INSERT INTO login_attempts(username,failed_count,locked_until,last_failed_at) VALUES(?1,?2,?3,?4)
+                     ON CONFLICT(username) DO UPDATE SET failed_count=excluded.failed_count,locked_until=excluded.locked_until,last_failed_at=excluded.last_failed_at",
+                    params![user, next_count, locked_until, now],
+                )?;
+                tx.execute(
+                    "DELETE FROM login_attempts WHERE last_failed_at<?1 AND (SELECT count(*) FROM login_attempts)>500",
+                    [now.saturating_sub(86400)],
+                )?;
+                tx.commit()?;
+                if cooldown > 0 {
+                    Err(NodeError::Locked(cooldown))
+                } else {
+                    Err(NodeError::Authentication)
+                }
+            }
+            Err(e) => Err(e),
+        }
     }
     fn put_identity(
         &self,
@@ -1118,8 +1356,11 @@ impl Node {
             if row["role"] != "CARRY" {continue}
             let header:Header=serde_json::from_value(row["header"].clone())?;
             for fp in &header.recipient_fps {
-                if old.config.usb_type=="CORE_NODE" || old.config.bound_mail_fps.contains(fp) {
-                    tx.execute("INSERT OR IGNORE INTO usb_written VALUES(?1,?2)",params![header.mail_id,fp])?;
+                if old.config.usb_type == "CORE_NODE"
+                    || old.config.bound_mail_fps.contains(&header.sender_fp)
+                    || old.config.bound_mail_fps.contains(fp)
+                {
+                    tx.execute("INSERT OR IGNORE INTO usb_written VALUES(?1,?2)", params![header.mail_id, fp])?;
                 }
             }
         }
@@ -1325,6 +1566,136 @@ mod rc1_regression_tests {
         let settings = node.identity_settings(&a)?;
         assert_eq!(settings.len(), 1);
         assert!(settings[0].2);
+        Ok(())
+    }
+
+    #[test]
+    fn personal_usb_sync_marks_sender_outbox_as_written() -> anyhow::Result<()> {
+        let node = Node::memory()?;
+        let alice = node.create_account("alice-id", "alice", "Firefly#2026")?;
+        let bob = node.create_account("bob-id", "bob", "Firefly#2026")?;
+        let a_id = node.create_identity_with_seed(&alice, "Alice")?;
+        let b_id = node.create_identity_with_seed(&bob, "Bob")?;
+
+        let mut sec_a = node.identity_secret(&alice, &a_id.pk_fp)?;
+        let sk_a = ed25519_dalek::SigningKey::from_bytes(&sec_a[..32].try_into().unwrap());
+        sec_a.zeroize();
+
+        let body = protocol::Body {
+            subject: "个人盘发信".into(),
+            body_markdown: "同步自己的个人盘后应消除待发队列".into(),
+            reply_to_id: None,
+            tags: vec![],
+            attachments: vec![],
+        };
+        let (hdr, payload) = protocol::create_mail(&a_id, &sk_a, &[b_id.clone()], &body, 4000, 4000 + 604800, "NORMAL")?;
+        node.compose(&alice, &hdr, &payload, &body, 4000)?;
+        assert_eq!(node.recipient_status(&alice, &hdr)?, vec![(b_id.pk_fp.clone(), false, false)]);
+
+        // Sync onto a personal USB bound ONLY to sender Alice (not receiver Bob).
+        let usb = tempfile::tempdir()?;
+        let cfg = UsbConfig::signed(
+            &ed25519_dalek::SigningKey::from_bytes(&[11; 32]),
+            "FIREFLY_NODE",
+            1,
+            vec![a_id.pk_fp.clone()],
+        )?;
+        media::publish(usb.path(), None, Some(&serde_jcs::to_vec(&cfg)?), &Snapshot::default(), true, || true)?;
+        node.sync_volume(&alice, usb.path(), 4001)?;
+
+        assert_eq!(node.recipient_status(&alice, &hdr)?, vec![(b_id.pk_fp, false, true)]);
+        Ok(())
+    }
+
+    #[test]
+    fn contact_verification_history_and_unverify_lifecycle() -> anyhow::Result<()> {
+        let node = Node::memory()?;
+        let alice = node.create_account("alice-id", "alice", "Firefly#2026")?;
+        let bob = node.create_account("bob-id", "bob", "Firefly#2026")?;
+        let bob_card = node.create_identity_with_seed(&bob, "Bob")?;
+
+        node.save_contact_with_audit(&alice, &bob_card, "好友B", true, Some("QR_PHOTO"), 5000)?;
+        let list = node.contacts(&alice)?;
+        assert!(list[0].2);
+        let hist1 = node.contact_verification_history(&alice, &bob_card.pk_fp)?;
+        assert_eq!(hist1.len(), 1);
+        assert_eq!((hist1[0].action.as_str(), hist1[0].method.as_str(), hist1[0].at_time), ("VERIFIED", "QR_PHOTO", 5000));
+
+        // Account isolation: bob cannot inspect or unverify alice's contact.
+        assert!(node.contact_verification_history(&bob, &bob_card.pk_fp)?.is_empty());
+        assert!(node.unverify_contact(&bob, &bob_card.pk_fp, 5010).is_err());
+
+        node.unverify_contact(&alice, &bob_card.pk_fp, 5020)?;
+        assert!(!node.contacts(&alice)?[0].2);
+        node.save_contact_with_audit(&alice, &bob_card, "好友B", true, Some("VERIFY_CODE"), 5030)?;
+        assert!(node.contacts(&alice)?[0].2);
+
+        let hist2 = node.contact_verification_history(&alice, &bob_card.pk_fp)?;
+        assert_eq!(hist2.len(), 3);
+        assert_eq!(hist2[0].method, "VERIFY_CODE");
+        assert_eq!(hist2[1].action, "UNVERIFIED");
+        assert_eq!(hist2[2].method, "QR_PHOTO");
+        Ok(())
+    }
+
+    #[test]
+    fn argon2id_upgrade_and_login_bruteforce_backoff_with_clock_clamp() -> anyhow::Result<()> {
+        assert!(validate_new_password("alice", "1234567").is_err());
+        assert!(validate_new_password("alice", "12345678").is_err());
+        assert!(validate_new_password("alice", "aaaaaaaa").is_err());
+        assert!(validate_new_password("alice", "alice").is_err());
+        assert!(validate_new_password("alice", "fixture-only").is_ok());
+
+        let node = Node::memory()?;
+        // Build a legacy account with Argon2::default() and NO row in account_kdf_params.
+        let legacy_pw = "LegacyPass#1";
+        let salt = SaltString::generate(&mut OsRng);
+        let legacy_hash = Argon2::default().hash_password(legacy_pw.as_bytes(), &salt).unwrap().to_string();
+        let mut legacy_salt = [0u8; 16];
+        AeadRng.fill_bytes(&mut legacy_salt);
+        let master = [7u8; 32];
+        let mut wrap = password_key(legacy_pw, &legacy_salt)?;
+        let wrapped = seal(&wrap, &master)?;
+        wrap.zeroize();
+        node.db.execute(
+            "INSERT INTO local_accounts VALUES('legacy-id','legacy',?1,?2,?3)",
+            params![legacy_hash, legacy_salt.as_slice(), wrapped],
+        )?;
+
+        let s1 = node.unlock("legacy", legacy_pw)?;
+        assert_eq!(s1.account_id, "legacy-id");
+        let params_row: (u32, u32, u32) = node.db.query_row(
+            "SELECT m_cost,t_cost,p_cost FROM account_kdf_params WHERE account_id='legacy-id'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        assert_eq!(params_row, (65536, 3, 1));
+        assert_eq!(node.unlock("legacy", legacy_pw)?.account_id, "legacy-id");
+
+        // Brute-force backoff schedule: 1..3 -> Authentication, 4 -> Locked(5), 5 -> Locked(15).
+        for _ in 0..3 {
+            assert!(matches!(node.unlock_guarded("legacy", "wrong", 1000), Err(NodeError::Authentication)));
+        }
+        assert!(matches!(node.unlock_guarded("legacy", "wrong", 1001), Err(NodeError::Locked(5))));
+        assert!(matches!(node.unlock_guarded("legacy", legacy_pw, 1003), Err(NodeError::Locked(3))));
+
+        // Clock rollback clamp: if wall clock jumped back to 10, remaining cooldown is clamped to 900s.
+        assert_eq!(node.login_cooldown_remaining("legacy", 10)?, 900);
+
+        // Once cooldown expires at now=1010, wrong attempt triggers 15s; then login at 1030 resets and logs warning.
+        assert!(matches!(node.unlock_guarded("legacy", "wrong", 1010), Err(NodeError::Locked(15))));
+        let (session, prior) = node.unlock_guarded("legacy", legacy_pw, 1030)?;
+        assert_eq!(prior, 5);
+        assert_eq!(node.login_cooldown_remaining("legacy", 1030)?, 0);
+        assert!(node.reports(&session)?[0].1.contains("5 次失败"));
+
+        // UI preferences round-trip.
+        let prefs = node.ui_preferences()?;
+        assert_eq!((prefs.theme.as_str(), prefs.font_size.as_str(), prefs.auto_lock_minutes), ("light", "medium", 15));
+        node.set_display_preferences("dark", "large")?;
+        node.set_auto_lock_minutes(&session, 30)?;
+        let prefs2 = node.ui_preferences()?;
+        assert_eq!((prefs2.theme.as_str(), prefs2.font_size.as_str(), prefs2.auto_lock_minutes), ("dark", "large", 30));
         Ok(())
     }
 }

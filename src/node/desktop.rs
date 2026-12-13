@@ -1,5 +1,20 @@
 use super::*;
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ContactVerificationEvent {
+    pub action: String,
+    pub method: String,
+    pub note: String,
+    pub at_time: u64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct UiPreferences {
+    pub theme: String,
+    pub font_size: String,
+    pub auto_lock_minutes: u64,
+}
+
 impl Node {
     pub fn remember_volume(&self, media:&crate::media::Recovered)->anyhow::Result<()> {
         use sha2::{Digest,Sha256};
@@ -35,14 +50,145 @@ impl Node {
     }
 
     pub fn save_contact(&self, session:&Session, card:&PublicIdentity, alias:&str, verified:bool) -> Result<()> {
+        self.save_contact_with_audit(session, card, alias, verified, None, 0)
+    }
+
+    pub fn save_contact_with_audit(
+        &self,
+        session: &Session,
+        card: &PublicIdentity,
+        alias: &str,
+        verified: bool,
+        method: Option<&str>,
+        now: u64,
+    ) -> Result<()> {
         self.import_identity(card)?;
-        self.db.execute("INSERT INTO desktop_contacts VALUES(?1,?2,?3,?4,?5)
-            ON CONFLICT(account_id,fp) DO UPDATE SET alias=excluded.alias,verified=max(desktop_contacts.verified,excluded.verified)",
-            params![session.account_id,card.pk_fp,serde_json::to_vec(card)?,alias,verified])?;
+        let prior: Option<bool> = self
+            .db
+            .query_row(
+                "SELECT verified FROM desktop_contacts WHERE account_id=?1 AND fp=?2",
+                params![session.account_id, card.pk_fp],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO desktop_contacts VALUES(?1,?2,?3,?4,?5)
+             ON CONFLICT(account_id,fp) DO UPDATE SET alias=excluded.alias,verified=max(desktop_contacts.verified,excluded.verified)",
+            params![session.account_id, card.pk_fp, serde_json::to_vec(card)?, alias, verified],
+        )?;
+        if verified && (prior != Some(true) || method.is_some()) {
+            let norm_method = match method {
+                Some("QR_PHOTO") => "QR_PHOTO",
+                Some("VERIFY_CODE") => "VERIFY_CODE",
+                Some("IN_PERSON_WORDS") => "IN_PERSON_WORDS",
+                _ => "MANUAL",
+            };
+            tx.execute(
+                "INSERT INTO contact_verification_history(account_id,fp,action,method,note,at_time) VALUES(?1,?2,'VERIFIED',?3,'',?4)",
+                params![session.account_id, card.pk_fp, norm_method, now],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
+
+    pub fn unverify_contact(&self, session: &Session, fp: &str, now: u64) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        let updated = tx.execute(
+            "UPDATE desktop_contacts SET verified=0 WHERE account_id=?1 AND fp=?2",
+            params![session.account_id, fp],
+        )?;
+        if updated != 1 {
+            return Err(NodeError::Invalid("找不到该联系人".into()));
+        }
+        tx.execute(
+            "INSERT INTO contact_verification_history(account_id,fp,action,method,note,at_time) VALUES(?1,?2,'UNVERIFIED','MANUAL_UNVERIFY','',?3)",
+            params![session.account_id, fp, now],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn contact_verification_history(
+        &self,
+        session: &Session,
+        fp: &str,
+    ) -> Result<Vec<ContactVerificationEvent>> {
+        let mut stmt = self.db.prepare(
+            "SELECT action,method,note,at_time FROM contact_verification_history WHERE account_id=?1 AND fp=?2 ORDER BY id DESC LIMIT 50",
+        )?;
+        let rows = stmt.query_map(params![session.account_id, fp], |r| {
+            Ok(ContactVerificationEvent {
+                action: r.get(0)?,
+                method: r.get(1)?,
+                note: r.get(2)?,
+                at_time: r.get(3)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(NodeError::from)
+    }
+
     pub fn delete_contact(&self, session:&Session, fp:&str) -> Result<()> {
-        self.db.execute("DELETE FROM desktop_contacts WHERE account_id=?1 AND fp=?2", params![session.account_id, fp])?;
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute("DELETE FROM desktop_contacts WHERE account_id=?1 AND fp=?2", params![session.account_id, fp])?;
+        tx.execute("DELETE FROM contact_verification_history WHERE account_id=?1 AND fp=?2", params![session.account_id, fp])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn ui_preferences(&self) -> Result<UiPreferences> {
+        let get = |key: &str| -> Result<Option<String>> {
+            Ok(self
+                .db
+                .query_row("SELECT value FROM desktop_settings WHERE key=?1", [key], |r| r.get(0))
+                .optional()?)
+        };
+        let theme = get("ui_theme")?
+            .filter(|v| matches!(v.as_str(), "light" | "dark"))
+            .unwrap_or_else(|| "light".into());
+        let font_size = get("ui_font_size")?
+            .filter(|v| matches!(v.as_str(), "small" | "medium" | "large"))
+            .unwrap_or_else(|| "medium".into());
+        let auto_lock_minutes = get("auto_lock_minutes")?
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|m| matches!(m, 0 | 5 | 15 | 30 | 60))
+            .unwrap_or(15);
+        Ok(UiPreferences {
+            theme,
+            font_size,
+            auto_lock_minutes,
+        })
+    }
+
+    pub fn set_display_preferences(&self, theme: &str, font_size: &str) -> Result<()> {
+        if !matches!(theme, "light" | "dark") {
+            return Err(NodeError::Invalid("无效的主题设置".into()));
+        }
+        if !matches!(font_size, "small" | "medium" | "large") {
+            return Err(NodeError::Invalid("无效的字体大小设置".into()));
+        }
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO desktop_settings VALUES('ui_theme',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [theme],
+        )?;
+        tx.execute(
+            "INSERT INTO desktop_settings VALUES('ui_font_size',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [font_size],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn set_auto_lock_minutes(&self, _session: &Session, minutes: u64) -> Result<()> {
+        if !matches!(minutes, 0 | 5 | 15 | 30 | 60) {
+            return Err(NodeError::Invalid("无效的自动锁屏时间".into()));
+        }
+        self.db.execute(
+            "INSERT INTO desktop_settings VALUES('auto_lock_minutes',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [minutes.to_string()],
+        )?;
         Ok(())
     }
 

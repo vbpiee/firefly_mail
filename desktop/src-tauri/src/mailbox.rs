@@ -1,4 +1,5 @@
 use super::{AppState,Node,Session,parse_card};
+use firefly_mail::node::ContactVerificationEvent;
 use firefly_mail::protocol::PublicIdentity;
 use serde_json::Value;
 use tauri::State;
@@ -17,8 +18,20 @@ pub fn contact_list(state:State<AppState>)->Result<Vec<(PublicIdentity,String,bo
 }
 
 #[tauri::command]
-pub fn save_contact(card:PublicIdentity,alias:String,verified:bool,state:State<AppState>)->Result<(),String>{
-    with_account(&state,|node,s|node.save_contact(s,&card,&alias,verified).map_err(|e|e.to_string()))
+pub fn save_contact(card:PublicIdentity,alias:String,verified:bool,method:Option<String>,state:State<AppState>)->Result<(),String>{
+    let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e|e.to_string())?.as_secs();
+    with_account(&state,|node,s|node.save_contact_with_audit(s,&card,&alias,verified,method.as_deref(),now).map_err(|e|e.to_string()))
+}
+
+#[tauri::command]
+pub fn unverify_contact(fp:String,state:State<AppState>)->Result<(),String>{
+    let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e|e.to_string())?.as_secs();
+    with_account(&state,|node,s|node.unverify_contact(s,&fp,now).map_err(|e|e.to_string()))
+}
+
+#[tauri::command]
+pub fn contact_verify_history(fp:String,state:State<AppState>)->Result<Vec<ContactVerificationEvent>,String>{
+    with_account(&state,|node,s|node.contact_verification_history(s,&fp).map_err(|e|e.to_string()))
 }
 
 #[tauri::command]

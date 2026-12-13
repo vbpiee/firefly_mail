@@ -118,7 +118,7 @@ export default function Recipients({
             <button
               key={id.pk_fp}
               type="button"
-              style={idx === activeIdx ? { background: '#eef6f1' } : undefined}
+              style={idx === activeIdx ? { background: 'var(--ff-primary-soft)' } : undefined}
               title={id.pk_fp}
               onMouseDown={e => {
                 e.preventDefault();

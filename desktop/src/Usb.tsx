@@ -10,7 +10,16 @@ type Disk = {
   owner: boolean;
   bound: string[];
   read_only: boolean;
+  free_bytes?: number | null;
 };
+
+function formatSpace(bytes: number | null | undefined): string {
+  if (bytes == null || !Number.isFinite(bytes)) return '';
+  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GiB`;
+  if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(1)} MiB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  return `${bytes} B`;
+}
 
 export default function Usb({
   ids,
@@ -141,9 +150,10 @@ export default function Usb({
                       {disk.owner ? '归属盘 · 可更新绑定' : '访客盘 · 只读名单同步'}
                     </span>
                   </h3>
-                  <p style={{ margin: 0, fontSize: 13 }}>
+                  <p style={{ margin: 0, fontSize: '0.92rem' }}>
                     第 {disk.generation} 代 · {disk.type === 'CORE_NODE' ? '骨干盘' : '普通萤火盘'}
                     {disk.read_only ? ' · 只读恢复' : ''}
+                    {disk.free_bytes != null ? ` · 剩余空间 ${formatSpace(disk.free_bytes)}` : ''}
                   </p>
                 </div>
                 <div className="page-actions">

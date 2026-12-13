@@ -5,6 +5,15 @@ import { HelpButton, HelpTopic } from './HelpModal';
 import { scanQrFromFile } from './qrScan';
 
 type Contact = [Identity, string, boolean];
+type ContactVerificationEvent = { action: string; method: string; note: string; at_time: number };
+
+const METHOD_LABELS: Record<string, string> = {
+  QR_PHOTO: '回传二维码照片核对',
+  VERIFY_CODE: '12 位核验确认码',
+  IN_PERSON_WORDS: '短 ID + 四词人工核对',
+  MANUAL_UNVERIFY: '手动取消核验',
+  MANUAL: '手动核验',
+};
 
 async function verifyCode(fp: string) {
   const label = new TextEncoder().encode('FF_VERIFY31\0');
@@ -44,12 +53,22 @@ export default function Contacts({
   const [alias, setAlias] = useState('');
   const [code, setCode] = useState('');
   const [matched, setMatched] = useState(false);
+  const [history, setHistory] = useState<ContactVerificationEvent[]>([]);
+  const [confirmUnverify, setConfirmUnverify] = useState(false);
   const [error, setError] = useState('');
 
   const refresh = async () => {
     const next = await invoke<Contact[]>('contact_list');
     setList(next);
     return next;
+  };
+
+  const loadHistory = async (fp: string) => {
+    try {
+      setHistory(await invoke<ContactVerificationEvent[]>('contact_verify_history', { fp }));
+    } catch {
+      setHistory([]);
+    }
   };
 
   useEffect(() => {
@@ -65,7 +84,9 @@ export default function Contacts({
     setAlias(source.find(([c]) => c.pk_fp === id.pk_fp)?.[1] || '');
     setCode('');
     setMatched(false);
+    setConfirmUnverify(false);
     setError('');
+    loadHistory(id.pk_fp);
   }
 
   const conflict = (id: Identity) =>
@@ -78,14 +99,36 @@ export default function Contacts({
   async function save(verified: boolean) {
     if (!card) return;
     try {
-      if (verified && !matched && (await verifyCode(card.pk_fp)) !== code.trim().toUpperCase()) {
-        throw Error('核验确认码不匹配');
+      let method: string | null = null;
+      if (verified) {
+        if (code.trim()) {
+          if ((await verifyCode(card.pk_fp)) !== code.trim().toUpperCase()) {
+            throw Error('核验确认码不匹配');
+          }
+          method = 'VERIFY_CODE';
+        } else if (matched) {
+          method = 'IN_PERSON_WORDS';
+        } else {
+          throw Error('请输入 12 位确认码或勾选当面核对');
+        }
       }
-      await invoke('save_contact', { card, alias, verified });
+      await invoke('save_contact', { card, alias, verified, method });
       const next = await refresh();
       select(card, next);
       setInput('');
       onToast(verified ? '已保存并升级为「已当面核验」' : '联系人与备注已保存');
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
+  async function doUnverify() {
+    if (!card) return;
+    try {
+      await invoke('unverify_contact', { fp: card.pk_fp });
+      const next = await refresh();
+      select(card, next);
+      onToast('已取消核验，该联系人已恢复为「未核验」');
     } catch (e) {
       setError(String(e));
     }
@@ -136,7 +179,7 @@ export default function Contacts({
       if (scanned.pk_fp !== card.pk_fp) {
         throw Error('图片中的名片指纹与当前联系人不一致，请谨防冒充！');
       }
-      await invoke('save_contact', { card, alias, verified: true });
+      await invoke('save_contact', { card, alias, verified: true, method: 'QR_PHOTO' });
       const next = await refresh();
       select(card, next);
       onToast('回传二维码完整指纹一致，已升级为「已当面核验」');
@@ -250,7 +293,7 @@ export default function Contacts({
           {card ? (
             <div className="list-stack" style={{ gap: 16 }}>
               {conflict(card) && (
-                <p className="error card-box" style={{ background: '#fdeeee', borderColor: '#f3b9b9', margin: 0 }}>
+                <p className="error card-box conflict-alert" style={{ margin: 0 }}>
                   警告：检测到同短码/重名但公钥不同的新身份，已保护原有已核验联系人，请核对完整指纹！
                 </p>
               )}
@@ -299,53 +342,139 @@ export default function Contacts({
                   </div>
 
                   <div className="card-box tinted">
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
-                      <strong style={{ fontSize: 13 }}>线下当面核验闭环</strong>
-                      <button
-                        type="button"
-                        className="muted"
-                        style={{ fontSize: 12, textDecoration: 'underline' }}
-                        onClick={() => onOpenHelp('contacts')}
-                      >
-                        如何核验？
-                      </button>
-                    </div>
-                    <div className="scan-box" style={{ marginBottom: 10 }}>
-                      <span style={{ fontSize: 12 }}>📷 上传回传二维码照片自动核验</span>
-                      <label className="file-btn">
-                        选择二维码图片
-                        <input
-                          type="file"
-                          accept="image/*"
-                          onChange={e => {
-                            const f = e.target.files?.[0];
-                            e.target.value = '';
-                            handleVerifyPhoto(f);
-                          }}
-                        />
-                      </label>
-                    </div>
-                    <label style={{ display: 'block', margin: '8px 0', fontSize: 12.5 }}>
-                      手机核验确认码
-                      <input
-                        className="field-input mono"
-                        value={code}
-                        placeholder="VRF-XXXX-XXXX-XXXX"
-                        onChange={e => setCode(e.target.value)}
-                      />
-                    </label>
-                    <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12.5, margin: '8px 0' }}>
-                      <input type="checkbox" checked={matched} onChange={e => setMatched(e.target.checked)} />
-                      已当面核对短 ID 和四个核验词
-                    </label>
-                    <button
-                      type="button"
-                      className="primary"
-                      disabled={!code.trim() && !matched}
-                      onClick={() => save(true)}
-                    >
-                      确认已当面核验
-                    </button>
+                    {currentEntry?.[2] ? (
+                      <>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 10 }}>
+                          <strong style={{ fontSize: '0.93rem' }}>✓ 已当面核验 · 核验历史</strong>
+                          <button
+                            type="button"
+                            className="muted"
+                            style={{ fontSize: '0.84rem', textDecoration: 'underline' }}
+                            onClick={() => onOpenHelp('contacts')}
+                          >
+                            核验说明
+                          </button>
+                        </div>
+                        {(() => {
+                          const latestVerified = history.find(h => h.action === 'VERIFIED');
+                          return (
+                            <div className="verify-summary">
+                              <span className="badge badge-verified">✓ 当前已核验</span>
+                              <span className="muted" style={{ fontSize: '0.86rem' }}>
+                                {latestVerified
+                                  ? `${new Date(latestVerified.at_time * 1000).toLocaleString()} · ${METHOD_LABELS[latestVerified.method] || latestVerified.method}`
+                                  : '历史版本已核验（无详细时间记录）'}
+                              </span>
+                            </div>
+                          );
+                        })()}
+                        {history.length > 0 && (
+                          <div className="verify-history-list">
+                            {history.map((ev, i) => (
+                              <div key={i} className="verify-history-row">
+                                <span>
+                                  <strong>{ev.action === 'VERIFIED' ? '升级为已核验' : '取消核验'}</strong>
+                                  <span className="muted"> · {METHOD_LABELS[ev.method] || ev.method}</span>
+                                </span>
+                                <span className="muted" style={{ fontSize: '0.8rem' }}>
+                                  {new Date(ev.at_time * 1000).toLocaleString()}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                        <div className="page-actions" style={{ marginTop: 12 }}>
+                          {!confirmUnverify ? (
+                            <button
+                              type="button"
+                              className="danger-link"
+                              onClick={() => setConfirmUnverify(true)}
+                            >
+                              取消核验
+                            </button>
+                          ) : (
+                            <>
+                              <button type="button" className="danger" onClick={doUnverify}>
+                                确认取消核验
+                              </button>
+                              <button
+                                type="button"
+                                className="secondary"
+                                onClick={() => setConfirmUnverify(false)}
+                              >
+                                保留
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+                          <strong style={{ fontSize: '0.93rem' }}>线下当面核验闭环</strong>
+                          <button
+                            type="button"
+                            className="muted"
+                            style={{ fontSize: '0.84rem', textDecoration: 'underline' }}
+                            onClick={() => onOpenHelp('contacts')}
+                          >
+                            如何核验？
+                          </button>
+                        </div>
+                        <div className="scan-box" style={{ marginBottom: 10 }}>
+                          <span style={{ fontSize: '0.86rem' }}>📷 上传回传二维码照片自动核验</span>
+                          <label className="file-btn">
+                            选择二维码图片
+                            <input
+                              type="file"
+                              accept="image/*"
+                              onChange={e => {
+                                const f = e.target.files?.[0];
+                                e.target.value = '';
+                                handleVerifyPhoto(f);
+                              }}
+                            />
+                          </label>
+                        </div>
+                        <label style={{ display: 'block', margin: '8px 0', fontSize: '0.88rem' }}>
+                          手机核验确认码
+                          <input
+                            className="field-input mono"
+                            value={code}
+                            placeholder="VRF-XXXX-XXXX-XXXX"
+                            onChange={e => setCode(e.target.value)}
+                          />
+                        </label>
+                        <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: '0.88rem', margin: '8px 0' }}>
+                          <input type="checkbox" checked={matched} onChange={e => setMatched(e.target.checked)} />
+                          已当面核对短 ID 和四个核验词
+                        </label>
+                        <button
+                          type="button"
+                          className="primary"
+                          disabled={!code.trim() && !matched}
+                          onClick={() => save(true)}
+                        >
+                          确认已当面核验
+                        </button>
+                        {history.length > 0 && (
+                          <div className="verify-history-list" style={{ marginTop: 12 }}>
+                            <strong style={{ fontSize: '0.82rem' }} className="muted">过往核验记录</strong>
+                            {history.map((ev, i) => (
+                              <div key={i} className="verify-history-row">
+                                <span>
+                                  <strong>{ev.action === 'VERIFIED' ? '升级为已核验' : '取消核验'}</strong>
+                                  <span className="muted"> · {METHOD_LABELS[ev.method] || ev.method}</span>
+                                </span>
+                                <span className="muted" style={{ fontSize: '0.8rem' }}>
+                                  {new Date(ev.at_time * 1000).toLocaleString()}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </>
+                    )}
                   </div>
                 </div>
               </div>

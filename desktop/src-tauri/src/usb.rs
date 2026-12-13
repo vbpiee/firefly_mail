@@ -106,6 +106,34 @@ pub fn usb_bind(path: String, uuid: String, mut members: Vec<String>, state: Sta
     node.set_usb_members(session,&uuid,&config.bound_mail_fps).map_err(|e|e.to_string())
 }
 
+fn format_capacity(bytes: u64) -> String {
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const KIB: f64 = 1024.0;
+    if bytes as f64 >= GIB {
+        format!("{:.2} GiB", bytes as f64 / GIB)
+    } else if bytes as f64 >= MIB {
+        format!("{:.1} MiB", bytes as f64 / MIB)
+    } else if bytes as f64 >= KIB {
+        format!("{:.1} KiB", bytes as f64 / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+pub(crate) fn check_export_space(available: u64, required_bytes: u64) -> Result<(), String> {
+    const SAFETY_MARGIN: u64 = 4 * 1024 * 1024;
+    let needed = required_bytes.saturating_add(SAFETY_MARGIN);
+    if available < needed {
+        return Err(format!(
+            "U 盘剩余空间不足：需要约 {}（含 4 MiB 安全余量），当前仅剩 {}",
+            format_capacity(needed),
+            format_capacity(available)
+        ));
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub fn export_distribution(source:String,path:String,state:State<AppState>) -> Result<String,String> {
     use base64::{Engine,engine::general_purpose::STANDARD};
@@ -125,11 +153,23 @@ pub fn export_distribution(source:String,path:String,state:State<AppState>) -> R
     let der=STANDARD.decode(pem.lines().nth(1).ok_or("发布公钥缺失")?).map_err(|e|e.to_string())?;
     let key=VerifyingKey::from_bytes(der[12..].try_into().map_err(|_|"公钥格式错误")?).map_err(|e|e.to_string())?;
     key.verify_strict(&manifest,&Signature::from_slice(&signature).map_err(|e|e.to_string())?).map_err(|_|"发布者签名无效")?;
-    let stage=tempfile::Builder::new().prefix(".installers-").tempdir_in(root).map_err(|e|e.to_string())?;
+    let mut entries: Vec<(&str, &str)> = Vec::new();
     let mut names=BTreeSet::new();
+    let mut total_bytes: u64 = (manifest.len() + signature.len() + pem.len()) as u64;
     for line in std::str::from_utf8(&manifest).map_err(|e|e.to_string())?.lines() {
         let (digest,name)=line.split_once("  ").ok_or("校验清单格式错误")?;
         if name.starts_with('.') || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) || !names.insert(name) {return Err("清单文件名无效".into())}
+        let meta = fs::metadata(source.join(name)).map_err(|e| format!("无法读取分发文件 {name}：{e}"))?;
+        total_bytes = total_bytes.checked_add(meta.len()).ok_or("分发包总大小溢出")?;
+        entries.push((digest, name));
+    }
+    for required in ["FireflyMail_Windows_x64_Setup.exe","FireflyMail_macOS_Universal.dmg","FireflyMail_Win_Portable.exe","MicrosoftEdgeWebView2RuntimeInstallerX64.exe","verify.html","INSTALL.md"] {
+        if !names.contains(required) {return Err(format!("分发包缺少 {required}"))}
+    }
+    let available = media::available_space(root).map_err(|e| format!("无法读取 U 盘剩余容量：{e}"))?;
+    check_export_space(available, total_bytes)?;
+    let stage=tempfile::Builder::new().prefix(".installers-").tempdir_in(root).map_err(|e|e.to_string())?;
+    for (digest, name) in entries {
         let mut input=File::open(source.join(name)).map_err(|e|e.to_string())?;
         let out=stage.path().join(name);
         let mut output=File::create_new(&out).map_err(|e|e.to_string())?;
@@ -139,12 +179,22 @@ pub fn export_distribution(source:String,path:String,state:State<AppState>) -> R
         io::copy(&mut File::open(out).map_err(|e|e.to_string())?,&mut hash).map_err(|e|e.to_string())?;
         if hex::encode(hash.finalize())!=digest {return Err(format!("文件校验失败：{name}"))}
     }
-    for required in ["FireflyMail_Windows_x64_Setup.exe","FireflyMail_macOS_Universal.dmg","FireflyMail_Win_Portable.exe","MicrosoftEdgeWebView2RuntimeInstallerX64.exe","verify.html","INSTALL.md"] {
-        if !names.contains(required) {return Err(format!("分发包缺少 {required}"))}
-    }
     for (name,bytes) in [("SHA256SUMS.txt",&manifest[..]),("SHA256SUMS.sig",&signature[..]),("publisher.pem",pem.as_bytes())] {
         fs::write(stage.path().join(name),bytes).map_err(|e|e.to_string())?;
     }
     fs::rename(stage.path(),target).map_err(|e|e.to_string())?;
-    Ok("安装包、签名清单和安装说明已校验并导出".into())
+    Ok(format!("安装包、签名清单和安装说明已校验并导出（共 {}）", format_capacity(total_bytes)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_export_space;
+
+    #[test]
+    fn rejects_insufficient_usb_space_before_copy() {
+        let required = 600 * 1024 * 1024;
+        let err = check_export_space(500 * 1024 * 1024, required).unwrap_err();
+        assert!(err.contains("剩余空间不足"));
+        assert!(check_export_space(700 * 1024 * 1024, required).is_ok());
+    }
 }
