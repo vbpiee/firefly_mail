@@ -1,0 +1,189 @@
+use super::{Node, NodeError, Result, Session};
+use crate::protocol::{Header, POW_DIFFICULTY};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct AdmissionPolicy {
+    pub direct_limit: u32,
+    pub public_limit: u32,
+    pub cold_limit: u32,
+    pub pow_bits: u8,
+    pub pool_bytes: u64,
+    pub banned: BTreeSet<String>,
+}
+
+impl Default for AdmissionPolicy {
+    fn default() -> Self {
+        Self {
+            direct_limit: 20,
+            public_limit: 5,
+            cold_limit: 5,
+            pow_bits: POW_DIFFICULTY,
+            pool_bytes: 10 * 1024 * 1024 * 1024,
+            banned: Default::default(),
+        }
+    }
+}
+
+impl AdmissionPolicy {
+    fn validate(&self) -> Result<()> {
+        if self.pool_bytes > (1 << 50)
+            || !(POW_DIFFICULTY..=32).contains(&self.pow_bits)
+            || self.banned.len() > 4096
+            || self.banned.iter().any(|fp| {
+                fp.len() != 64
+                    || !fp
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
+        {
+            return Err(NodeError::Invalid(
+                "请核对空间配额、PoW 位数或完整小写指纹".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn load(db: &Connection) -> Result<Self> {
+        let bytes: Option<String> = db
+            .query_row(
+                "SELECT value FROM desktop_settings WHERE key='admission'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(match bytes {
+            Some(raw) => serde_json::from_str(&raw)?,
+            None => Self::default(),
+        })
+    }
+
+    pub(super) fn check_space(&self, db: &Connection, additional: usize) -> Result<()> {
+        let used: u64 =
+            db.query_row("SELECT used FROM relay_usage WHERE id=1", [], |r| r.get(0))?;
+        if additional > 0 && used.saturating_add(additional as u64) > self.pool_bytes {
+            return Err(NodeError::Denied("空间配额"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_new(
+        &self,
+        db: &Connection,
+        header: &Header,
+        now: u64,
+        batch_count: u32,
+    ) -> Result<()> {
+        let direct = header.recipient_type == "DIRECT";
+        let limit = if direct {
+            self.direct_limit
+        } else {
+            self.public_limit
+        };
+        let count: u32 = db.query_row("SELECT count(*) FROM relay WHERE completed=0 AND
+          json_extract(CAST(header AS TEXT),'$.sender_fp')=?1 AND json_extract(CAST(header AS TEXT),'$.recipient_type')=?2 AND expires_at>=?3",
+          params![header.sender_fp,header.recipient_type,now.saturating_sub(43200)], |r|r.get(0))?;
+        if count >= limit {
+            return Err(NodeError::Denied(if direct {
+                "定向配额"
+            } else {
+                "公共配额"
+            }));
+        }
+        if batch_count >= self.cold_limit {
+            let local: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM identities WHERE pk_fp=?1 AND active=1)",
+                [&header.sender_fp],
+                |r| r.get(0),
+            )?;
+            if !local {
+                return Err(NodeError::Denied("冷启动限流"));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Node {
+    pub fn outbound_pow_bits(&self) -> Result<u8> {
+        Ok(AdmissionPolicy::load(&self.db)?.pow_bits)
+    }
+    pub fn admin_policy(&self, session: &Session) -> Result<AdmissionPolicy> {
+        if !self.is_admin(session)? {
+            return Err(NodeError::Permission);
+        }
+        AdmissionPolicy::load(&self.db)
+    }
+    pub fn save_policy(&self, session: &Session, policy: &AdmissionPolicy) -> Result<()> {
+        if !self.is_admin(session)? {
+            return Err(NodeError::Permission);
+        }
+        policy.validate()?;
+        self.db.execute("INSERT INTO desktop_settings VALUES('admission',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [serde_json::to_string(policy)?])?;
+        Ok(())
+    }
+}
+
+#[derive(Default, Debug)]
+pub struct ImportReport {
+    pub accepted: usize,
+    pub existing: usize,
+    pub rejected: BTreeMap<&'static str, usize>,
+}
+
+impl std::fmt::Display for ImportReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "新入池 {}，已在池 {}，拒收 {}",
+            self.accepted,
+            self.existing,
+            self.rejected.values().sum::<usize>()
+        )?;
+        for (reason, count) in &self.rejected {
+            write!(f, " · {reason} {count}")?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    #[test]
+    fn backfill_and_retries_use_actual_available_bytes() -> anyhow::Result<()> {
+        let node = Node::memory()?;
+        let admin = node.create_account("a", "admin", "fixture")?;
+        let vector: serde_json::Value =
+            serde_json::from_str(include_str!("../../test_vectors/v31_two_recipient.json"))?;
+        let sender = serde_json::from_value(vector["sender"].clone())?;
+        let header: Header = serde_json::from_value(vector["header"].clone())?;
+        let payload = URL_SAFE_NO_PAD.decode(vector["payload"].as_str().unwrap())?;
+        node.import_identity(&sender)?;
+        let mut policy = node.admin_policy(&admin)?;
+        policy.pool_bytes = serde_json::to_vec(&header)?.len() as u64;
+        node.save_policy(&admin, &policy)?;
+        assert!(node.ingest(&header, None, 1001)?);
+        assert!(matches!(
+            node.ingest(&header, Some(&payload), 1002),
+            Err(NodeError::Denied("空间配额"))
+        ));
+        policy.pool_bytes += payload.len() as u64;
+        policy.direct_limit = 0;
+        node.save_policy(&admin, &policy)?;
+        assert!(!node.ingest(&header, Some(&payload), 1003)?);
+        assert!(!node.ingest(&header, Some(&payload), 1004)?);
+        let usage = || {
+            node.db
+                .query_row("SELECT used FROM relay_usage", [], |r| r.get::<_, u64>(0))
+        };
+        assert_eq!(usage()?, policy.pool_bytes);
+        node.gc(header.expires_at + 43201, true)?;
+        assert_eq!(usage()?, 0);
+        Ok(())
+    }
+}

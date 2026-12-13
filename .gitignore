@@ -1,0 +1,9 @@
+/target/
+/desktop/src-tauri/target/
+.DS_Store
+
+.tools/
+node_modules
+node_modules/
+dist/
+/release/

@@ -1,0 +1,1331 @@
+import { useEffect, useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import { invoke } from '@tauri-apps/api/core';
+import './style.css';
+import appIconUrl from './assets/app-icon.png';
+import AdminPolicy from './AdminPolicy';
+import AdminAccounts from './AdminAccounts';
+import Usb from './Usb';
+import Contacts from './Contacts';
+import Recipients, { Contact } from './Recipients';
+import { Identity, IdentitySettingRow, IdentityWorkspace, shortId } from './Identity';
+import { HelpButton, HelpModal, HelpTopic } from './HelpModal';
+
+type Attachment = { filename: string; mime_type: string; size_bytes: number; data_b64: string };
+type Kind = 'DIRECT' | 'PUBLIC';
+type Draft = {
+  kind?: Kind;
+  subject: string;
+  text: string;
+  recipient: string;
+  sender: string;
+  reply: string | null;
+  attachments: Attachment[];
+};
+type Address = { nickname: string | null; pk_fp: string };
+type Mail = {
+  kind: Kind;
+  sent: number | null;
+  received: number | null;
+  recipients: Address[];
+  sender: Identity | null;
+  id: string;
+  owner: string;
+  html: string;
+  is_read?: boolean;
+  body: { subject: string; attachments: Attachment[] };
+  delivery: null | { expires: number; recipients: [string, boolean, boolean][] };
+};
+type Counts = {
+  inbox: number;
+  inbox_unread: number;
+  outbox: number;
+  sent: number;
+  drafts: number;
+  public: number;
+};
+
+const folders: Record<string, string> = {
+  INBOX: '收件箱',
+  OUTBOX: '待发队列',
+  SENT: '已发送',
+  PUBLIC: 'Public 广场',
+};
+
+const mime: Record<string, string> = {
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  png: 'image/png',
+  webp: 'image/webp',
+  mp3: 'audio/mpeg',
+  ogg: 'audio/ogg',
+  wav: 'audio/wav',
+  m4a: 'audio/mp4',
+  mp4: 'video/mp4',
+  webm: 'video/webm',
+  txt: 'text/plain',
+  md: 'text/markdown',
+};
+
+function time(value: number | null) {
+  return value == null ? '未记录' : new Date(value * 1000).toLocaleString();
+}
+
+function Delivery({ mail, resolve }: { mail: Mail; resolve: (fp: string, fallback?: string | null) => { name: string } }) {
+  const delivery = mail.delivery;
+  if (!delivery?.recipients.length) return null;
+  const confirmedCount = delivery.recipients.filter(([, ok]) => ok).length;
+  return (
+    <section className="delivery-card">
+      <div className="delivery-head">
+        <span>投递确认进度（仅依据本机已核验回执）</span>
+        <b>
+          {delivery.expires * 1000 < Date.now() ? '已到期，' : ''}
+          本机已确认 {confirmedCount}/{delivery.recipients.length}
+        </b>
+      </div>
+      <div className="delivery-chips">
+        {delivery.recipients.map(([fp, ok, written]) => (
+          <span
+            key={fp}
+            className={`delivery-chip ${ok ? 'ok' : written ? 'written' : ''}`}
+            title={fp}
+          >
+            {ok ? '✓' : written ? '💾' : '⏳'} {resolve(fp).name} ({shortId(fp)}) ·{' '}
+            {ok ? '收件设备已确认接收' : written ? '已写入 U 盘 · 回执未到' : '本地待发'}
+          </span>
+        ))}
+      </div>
+    </section>
+  );
+}
+
+function Login({ onLogin }: { onLogin: (name: string) => void }) {
+  const [accounts, setAccounts] = useState<string[]>([]);
+  const [username, setUsername] = useState('');
+  const [password, setPassword] = useState('');
+  const [confirmation, setConfirmation] = useState('');
+  const [create, setCreate] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    invoke<string[]>('accounts')
+      .then(setAccounts)
+      .catch(e => setError(String(e)));
+  }, []);
+
+  async function submit(e: React.FormEvent) {
+    e.preventDefault();
+    setError('');
+    if (create && password !== confirmation) {
+      setError('两次输入的密码不一致');
+      return;
+    }
+    setBusy(true);
+    try {
+      await invoke(create ? 'create_account' : 'login', {
+        username: username.trim(),
+        password,
+        confirmation,
+      });
+      onLogin(username.trim());
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <main className="login">
+      <form className="login-card" onSubmit={submit}>
+        <div className="login-brand">
+          <img className="login-icon" src={appIconUrl} alt="萤火之光" />
+          <h1>萤火之光</h1>
+          <p className="subtitle">{create ? '创建本地账号' : '登录本地账号'}</p>
+        </div>
+        <label>
+          账号
+          <input required list="accounts" value={username} onChange={e => setUsername(e.target.value)} />
+        </label>
+        <datalist id="accounts">
+          {accounts.map(x => (
+            <option key={x}>{x}</option>
+          ))}
+        </datalist>
+        <label>
+          密码
+          <input required type="password" value={password} onChange={e => setPassword(e.target.value)} />
+        </label>
+        {create && (
+          <label>
+            确认密码
+            <input
+              required
+              type="password"
+              value={confirmation}
+              onChange={e => setConfirmation(e.target.value)}
+            />
+          </label>
+        )}
+        {error && (
+          <p className="error" role="alert">
+            {error}
+          </p>
+        )}
+        <button className="primary" disabled={busy}>
+          {create ? '确认创建' : '登录'}
+        </button>
+        <button
+          type="button"
+          disabled={busy}
+          className="secondary"
+          onClick={() => {
+            setCreate(!create);
+            setError('');
+            setConfirmation('');
+            setPassword('');
+          }}
+        >
+          {create ? '返回登录' : '创建账号'}
+        </button>
+      </form>
+    </main>
+  );
+}
+
+async function attachment(file: File): Promise<Attachment> {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 8192) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
+  }
+  return {
+    filename: file.name,
+    mime_type: mime[file.name.split('.').pop()?.toLowerCase() || ''] || '',
+    size_bytes: file.size,
+    data_b64: btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''),
+  };
+}
+
+function Mailbox({ account, onLock }: { account: string; onLock: () => void }) {
+  const [folder, setFolder] = useState('INBOX');
+  const [messages, setMessages] = useState<Mail[]>([]);
+  const [selected, setSelected] = useState<Mail | null>(null);
+  const [error, setError] = useState('');
+  const [toast, setToast] = useState('');
+  const [helpTopic, setHelpTopic] = useState<HelpTopic | null>(null);
+
+  const [ids, setIds] = useState<Identity[]>([]);
+  const [hasUnbacked, setHasUnbacked] = useState(false);
+  const [selectedIdentityFp, setSelectedIdentityFp] = useState('');
+  const [sender, setSender] = useState('');
+  const [nickname, setNickname] = useState('');
+  const [newId, setNewId] = useState(false);
+
+  const [panel, setPanel] = useState('mail');
+  const [admin, setAdmin] = useState(false);
+  const [role, setRole] = useState('FIREFLY_NODE');
+  const [query, setQuery] = useState('');
+  const [counts, setCounts] = useState<Counts>({
+    inbox: 0,
+    inbox_unread: 0,
+    outbox: 0,
+    sent: 0,
+    drafts: 0,
+    public: 0,
+  });
+
+  const [reportRows, setReportRows] = useState<[number, string][]>([]);
+  const [reportTab, setReportTab] = useState<'delivery' | 'logs'>('delivery');
+  const [sent, setSent] = useState<Mail[]>([]);
+
+  const [chosen, setChosen] = useState<Identity[]>([]);
+  const [kind, setKind] = useState<Kind>('DIRECT');
+  const [contacts, setContacts] = useState<Contact[]>([]);
+  const [subject, setSubject] = useState('');
+  const [text, setText] = useState('');
+  const [files, setFiles] = useState<File[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [draftId, setDraftId] = useState('');
+  const [drafts, setDrafts] = useState<[string, Draft][]>([]);
+  const [reply, setReply] = useState<string | null>(null);
+  const [savedFiles, setSavedFiles] = useState<Attachment[]>([]);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+
+  function notify(msg: string) {
+    setToast(msg);
+  }
+
+  useEffect(() => {
+    if (!toast) return;
+    const t = setTimeout(() => setToast(''), 2800);
+    return () => clearTimeout(t);
+  }, [toast]);
+
+  function go(value: string) {
+    setConfirmDelete(false);
+    setError('');
+    setPanel(value);
+  }
+
+  async function run(fn: () => Promise<void>) {
+    setBusy(true);
+    setError('');
+    try {
+      await fn();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function reloadContacts() {
+    setContacts(await invoke<Contact[]>('contact_list'));
+  }
+
+  async function reloadCounts() {
+    try {
+      setCounts(await invoke<Counts>('folder_counts'));
+    } catch {
+      // Ignore background count refresh errors while locked
+    }
+  }
+
+  async function refreshIdentityBackupFlag(rows?: IdentitySettingRow[]) {
+    const list = rows || (await invoke<IdentitySettingRow[]>('identity_settings'));
+    setHasUnbacked(list.some(([, , backedUp]) => !backedUp));
+  }
+
+  useEffect(() => {
+    Promise.all([
+      invoke<Identity[]>('identities'),
+      invoke<boolean>('admin_status'),
+      invoke<string>('get_role'),
+      invoke<IdentitySettingRow[]>('identity_settings'),
+      invoke<Contact[]>('contact_list'),
+      invoke<Counts>('folder_counts'),
+    ])
+      .then(([list, isAdmin, r, settings, contactRows, c]) => {
+        setIds(list);
+        setSender(list[0]?.pk_fp || '');
+        setSelectedIdentityFp(settings[0]?.[0].pk_fp || list[0]?.pk_fp || '');
+        setHasUnbacked(settings.some(([, , backedUp]) => !backedUp));
+        setAdmin(isAdmin);
+        setRole(r);
+        setContacts(contactRows);
+        setCounts(c);
+      })
+      .catch(e => setError(String(e)));
+  }, []);
+
+  useEffect(() => {
+    if (panel === 'compose' || panel === 'mail') {
+      reloadContacts().catch(e => setError(String(e)));
+    }
+  }, [panel]);
+
+  async function refreshMail() {
+    const rows = await invoke<Mail[]>('archives', { origin: folder });
+    setMessages(rows);
+    setSelected(null);
+    await reloadCounts();
+  }
+
+  useEffect(() => {
+    let current = true;
+    invoke<Mail[]>('archives', { origin: folder })
+      .then(rows => {
+        if (current) {
+          setMessages(rows);
+          setSelected(null);
+        }
+      })
+      .catch(e => setError(String(e)));
+    return () => {
+      current = false;
+    };
+  }, [folder]);
+
+  function resolveParty(fp: string, fallback?: string | null) {
+    const me = ids.find(i => i.pk_fp === fp);
+    if (me) return { name: me.nickname, isMe: true, verified: null as boolean | null, inContacts: true };
+    const contact = contacts.find(([c]) => c.pk_fp === fp);
+    if (contact) {
+      return {
+        name: contact[1] || contact[0].nickname,
+        isMe: false,
+        verified: contact[2],
+        inContacts: true,
+      };
+    }
+    return { name: fallback || shortId(fp), isMe: false, verified: null as boolean | null, inContacts: false };
+  }
+
+  function renderBadge(fp: string) {
+    const p = resolveParty(fp);
+    if (p.isMe) return <span className="badge badge-firefly">我</span>;
+    if (p.verified === true) return <span className="badge badge-verified">✓ 已核验</span>;
+    if (p.verified === false) return <span className="badge badge-unverified">! 未核验</span>;
+    return <span className="badge badge-muted">未入联系人</span>;
+  }
+
+  function compose(to: Identity | null = null, title = '', parent: string | null = null, mode: Kind = 'DIRECT') {
+    setDraftId('');
+    setKind(mode);
+    setChosen(to ? [to] : []);
+    setSubject(title);
+    setText('');
+    setFiles([]);
+    setSavedFiles([]);
+    setReply(parent);
+    go('compose');
+  }
+
+  const recipient = chosen.map(id => JSON.stringify(id)).join('\n');
+
+  async function saveDraft() {
+    const id = draftId || crypto.randomUUID();
+    const attachments = [...savedFiles, ...(await Promise.all(files.map(attachment)))];
+    await invoke('save_draft', { id, draft: { kind, subject, text, recipient, sender, reply, attachments } });
+    await reloadCounts();
+    await openDrafts();
+    notify('草稿已加密保存');
+  }
+
+  async function openDrafts() {
+    setDrafts(await invoke('draft_list'));
+    await reloadCounts();
+    go('drafts');
+  }
+
+  async function editDraft(id: string, d: Draft) {
+    const mode = d.kind || 'DIRECT';
+    let cards: Identity[] = [];
+    if (mode === 'DIRECT' && d.recipient.trim()) {
+      try {
+        cards = [await invoke<Identity>('decode_card', { card: d.recipient })];
+      } catch {
+        cards = await Promise.all(
+          d.recipient
+            .split('\n')
+            .filter(s => s.trim())
+            .map(card => invoke<Identity>('decode_card', { card })),
+        );
+      }
+    }
+    setDraftId(id);
+    setKind(mode);
+    setChosen(cards);
+    setSubject(d.subject);
+    setText(d.text);
+    if (d.sender) setSender(d.sender);
+    setReply(d.reply);
+    setFiles([]);
+    setSavedFiles(d.attachments);
+    go('compose');
+  }
+
+  async function removeDraft(id: string) {
+    await invoke('delete_draft', { id });
+    setDrafts(old => old.filter(([dId]) => dId !== id));
+    await reloadCounts();
+    notify('已删除草稿');
+  }
+
+  async function createIdentity() {
+    const id = await invoke<Identity>('new_identity', { nickname: nickname.trim() });
+    setIds(old => [...old, id]);
+    setSender(id.pk_fp);
+    setSelectedIdentityFp(id.pk_fp);
+    setNewId(false);
+    setNickname('');
+    await refreshIdentityBackupFlag();
+    go('identity');
+    notify('身份已创建，建议立即备份 18 词助记词');
+  }
+
+  async function send() {
+    const totalBytes =
+      files.reduce((n, f) => n + f.size, 0) + savedFiles.reduce((n, a) => n + a.size_bytes, 0);
+    if (kind === 'PUBLIC') {
+      const hasVideo =
+        files.some(f => /\.(mp4|webm)$/i.test(f.name)) ||
+        savedFiles.some(a => /\.(mp4|webm)$/i.test(a.filename));
+      if (hasVideo) throw Error('公共邮件禁止附带视频文件');
+      if (totalBytes > 2 * 1024 * 1024) throw Error('公共邮件附件与内容总量超过 2 MiB 上限');
+    } else if (totalBytes > 20 * 1024 * 1024) {
+      throw Error('私信附件总量超过 20 MiB 上限');
+    }
+
+    await invoke('send_message', {
+      sender,
+      kind,
+      recipient: kind === 'PUBLIC' ? 'Public' : recipient,
+      subject,
+      text,
+      replyToId: reply,
+      attachments: [...savedFiles, ...(await Promise.all(files.map(attachment)))],
+    });
+    if (draftId) await invoke('delete_draft', { id: draftId });
+    setSubject('');
+    setText('');
+    setChosen([]);
+    setFiles([]);
+    setSavedFiles([]);
+    const targetFolder = kind === 'PUBLIC' ? 'PUBLIC' : 'SENT';
+    setFolder(targetFolder);
+    if (folder === targetFolder) await refreshMail();
+    else await reloadCounts();
+    go('mail');
+    notify(kind === 'PUBLIC' ? '公共邮件已签名并写入广播队列' : '加密私信已写入待发队列');
+  }
+
+  async function openMail(m: Mail) {
+    go('mail');
+    setSelected(m);
+    if (!m.is_read && (folder === 'INBOX' || folder === 'PUBLIC')) {
+      setMessages(old =>
+        old.map(item => (item.id === m.id && item.owner === m.owner ? { ...item, is_read: true } : item)),
+      );
+      setSelected({ ...m, is_read: true });
+      try {
+        await invoke('mark_read', { id: m.id, owner: m.owner, origin: folder });
+        await reloadCounts();
+      } catch {
+        // Ignore non-fatal read receipt UI sync errors
+      }
+    }
+  }
+
+  async function reports() {
+    go('reports');
+    setReportRows(await invoke('reports'));
+    setSent(await invoke('archives', { origin: 'SENT' }));
+  }
+
+  const identity = ids.find(i => i.pk_fp === sender);
+  const q = query.trim().toLowerCase();
+  const visibleMessages = messages.filter(m => {
+    if (
+      folder === 'OUTBOX' &&
+      !(m.delivery && m.delivery.expires * 1000 > Date.now() && m.delivery.recipients.some(([, ok, written]) => !ok && !written))
+    ) {
+      return false;
+    }
+    if (!q) return true;
+    const senderInfo = m.sender ? resolveParty(m.sender.pk_fp, m.sender.nickname) : null;
+    const hay = [
+      m.body.subject,
+      m.sender?.nickname || '',
+      senderInfo?.name || '',
+      m.sender ? shortId(m.sender.pk_fp) : '',
+      ...m.recipients.map(r => `${r.nickname || ''} ${resolveParty(r.pk_fp, r.nickname).name} ${shortId(r.pk_fp)}`),
+    ]
+      .join(' ')
+      .toLowerCase();
+    return hay.includes(q);
+  });
+
+  const isSelectedSenderMine = Boolean(selected?.sender && ids.some(id => id.pk_fp === selected.sender!.pk_fp));
+  const isSelectedSenderKnown = Boolean(selected?.sender && contacts.some(([c]) => c.pk_fp === selected.sender!.pk_fp));
+  const showImportSenderBtn = Boolean(
+    selected?.sender && !isSelectedSenderMine && (selected.kind === 'PUBLIC' || !isSelectedSenderKnown),
+  );
+
+  return (
+    <div className="shell">
+      <header className="topbar">
+        <div className="brand">
+          <img src={appIconUrl} alt="萤火之光" />
+          <div className="brand-text">
+            <strong>萤火之光</strong>
+            <small>Firefly Mail</small>
+          </div>
+        </div>
+
+        <div className="topbar-actions">
+          <button type="button" className="primary" data-label="新建邮件" onClick={() => compose()}>
+            + 新建邮件
+          </button>
+          <button
+            type="button"
+            className="soft-btn"
+            data-label="新建公共邮件"
+            onClick={() => compose(null, '', null, 'PUBLIC')}
+          >
+            新建公共邮件
+          </button>
+          <button type="button" className="secondary" onClick={() => go('usb')}>
+            同步 U 盘
+          </button>
+          <button
+            type="button"
+            className="secondary"
+            data-label="新建身份"
+            onClick={() => {
+              setNewId(true);
+              setError('');
+            }}
+          >
+            新建身份
+          </button>
+        </div>
+
+        <div className="topbar-spacer" />
+
+        <div className="topbar-identity">
+          <label htmlFor="active-sender-select">发信身份</label>
+          <select
+            id="active-sender-select"
+            aria-label="当前发信身份"
+            value={sender}
+            onChange={e => setSender(e.target.value)}
+          >
+            {!ids.length && <option value="">尚无发信身份</option>}
+            {ids.map(i => (
+              <option key={i.pk_fp} value={i.pk_fp}>
+                {i.nickname} · {shortId(i.pk_fp)}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        <div className="topbar-status">
+          <span className={`badge ${role === 'CORE_NODE' ? 'badge-core' : 'badge-firefly'}`}>
+            <span className="role-dot" />
+            {role === 'CORE_NODE' ? '核心节点' : '萤火节点'}
+          </span>
+          <div className="account-meta">
+            <strong>
+              {account}
+              {admin ? ' · 管理员' : ''}
+            </strong>
+            {hasUnbacked && (
+              <button
+                type="button"
+                className="backup-remind"
+                onClick={() => go('identity')}
+              >
+                💡 建议备份身份密钥
+              </button>
+            )}
+          </div>
+          <button
+            type="button"
+            className="secondary"
+            data-label="锁定账号"
+            onClick={() =>
+              run(async () => {
+                await invoke('lock_account');
+                onLock();
+              })
+            }
+          >
+            锁定账号
+          </button>
+        </div>
+      </header>
+
+      <div className={panel === 'mail' ? 'columns' : 'columns workspace'}>
+        <nav className="sidebar">
+          <div className="nav-group">
+            <h3>我的邮箱</h3>
+            {(['INBOX', 'OUTBOX', 'SENT'] as const).map(key => {
+              const badgeVal =
+                key === 'INBOX'
+                  ? counts.inbox_unread || counts.inbox
+                  : key === 'OUTBOX'
+                  ? counts.outbox
+                  : counts.sent;
+              const badgeClass =
+                key === 'INBOX' && counts.inbox_unread > 0
+                  ? 'nav-count unread'
+                  : key === 'OUTBOX' && counts.outbox > 0
+                  ? 'nav-count pending'
+                  : 'nav-count';
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  data-label={folders[key]}
+                  className={`nav-btn ${panel === 'mail' && folder === key ? 'chosen' : ''}`}
+                  onClick={() => {
+                    go('mail');
+                    setFolder(key);
+                  }}
+                >
+                  <span className="nav-btn-label">{folders[key]}</span>
+                  {badgeVal > 0 && <span className={badgeClass}>{badgeVal}</span>}
+                </button>
+              );
+            })}
+            <button
+              type="button"
+              data-label="草稿箱"
+              className={`nav-btn ${panel === 'drafts' ? 'chosen' : ''}`}
+              onClick={() => run(openDrafts)}
+            >
+              <span className="nav-btn-label">草稿箱</span>
+              {counts.drafts > 0 && <span className="nav-count">{counts.drafts}</span>}
+            </button>
+          </div>
+
+          <div className="nav-group">
+            <h3>社区公共频道</h3>
+            <button
+              type="button"
+              data-label="Public 广场"
+              className={`nav-btn ${panel === 'mail' && folder === 'PUBLIC' ? 'chosen' : ''}`}
+              onClick={() => {
+                go('mail');
+                setFolder('PUBLIC');
+              }}
+            >
+              <span className="nav-btn-label">Public 广场</span>
+              {counts.public > 0 && <span className="nav-count">{counts.public}</span>}
+            </button>
+          </div>
+
+          <div className="nav-group nav-divider">
+            <h3>管理与同步</h3>
+            <button
+              type="button"
+              data-label="联系人与核验"
+              className={`nav-btn ${panel === 'contacts' ? 'chosen' : ''}`}
+              onClick={() => go('contacts')}
+            >
+              联系人与核验
+            </button>
+            <button
+              type="button"
+              data-label="我的身份"
+              className={`nav-btn ${panel === 'identity' ? 'chosen' : ''}`}
+              onClick={() => go('identity')}
+            >
+              我的身份
+            </button>
+            <button
+              type="button"
+              data-label="U盘管理与同步"
+              className={`nav-btn ${panel === 'usb' ? 'chosen' : ''}`}
+              onClick={() => go('usb')}
+            >
+              U盘管理与同步
+            </button>
+            <button
+              type="button"
+              data-label="传递报告"
+              className={`nav-btn ${panel === 'reports' ? 'chosen' : ''}`}
+              onClick={() => run(reports)}
+            >
+              传递报告
+            </button>
+            {admin && (
+              <button
+                type="button"
+                data-label="节点管理"
+                className={`nav-btn ${panel === 'admin' ? 'chosen' : ''}`}
+                onClick={() => go('admin')}
+              >
+                节点管理
+              </button>
+            )}
+          </div>
+
+          <div className="sidebar-foot">
+            <div>全离线本地加密存储</div>
+            <div>协议 ffusb/3.1 · v=31</div>
+          </div>
+        </nav>
+
+        <section className="list">
+          <div className="list-head">
+            <div className="list-title-row">
+              <h2>{folders[folder]}</h2>
+              <span>{visibleMessages.length} 封</span>
+            </div>
+            <input
+              aria-label="搜索邮件"
+              placeholder="搜索主题、备注、发/收件人或短 ID"
+              value={query}
+              onChange={e => setQuery(e.target.value)}
+            />
+          </div>
+          <div className="list-scroll">
+            {!visibleMessages.length && (
+              <p className="muted" style={{ padding: 20, textAlign: 'center' }}>
+                暂无邮件
+              </p>
+            )}
+            {visibleMessages.map(m => {
+              const isSentView = folder === 'SENT' || folder === 'OUTBOX';
+              const personLine = isSentView
+                ? '收件人：' +
+                  (m.kind === 'PUBLIC'
+                    ? 'Public'
+                    : m.recipients.map(r => resolveParty(r.pk_fp, r.nickname).name).join('、'))
+                : m.sender
+                ? resolveParty(m.sender.pk_fp, m.sender.nickname).name
+                : shortId(m.owner);
+              const senderInfo = m.sender ? resolveParty(m.sender.pk_fp, m.sender.nickname) : null;
+              const unread = !isSentView && m.is_read === false;
+              const confirmedCount = m.delivery?.recipients.filter(([, ok]) => ok).length || 0;
+              const totalCount = m.delivery?.recipients.length || 0;
+              return (
+                <button
+                  key={m.id + m.owner}
+                  type="button"
+                  className={`mail-row ${
+                    selected?.id === m.id && selected.owner === m.owner ? 'chosen' : ''
+                  } ${unread ? 'unread' : ''}`}
+                  onClick={() => openMail(m)}
+                >
+                  <div className="mail-row-top">
+                    <span className="mail-row-person">
+                      {unread && <span className="unread-dot" />}
+                      <span className="ellipsis">{personLine}</span>
+                      {!isSentView && senderInfo?.verified === true && (
+                        <span style={{ color: '#17683e', fontSize: 11 }} title="已当面核验">
+                          ✓
+                        </span>
+                      )}
+                    </span>
+                    <span className="mail-row-time">{time(m.sent)}</span>
+                  </div>
+                  <div className="mail-row-subject">{m.body.subject || '无主题'}</div>
+                  <div className="mail-row-foot">
+                    <span>{m.kind === 'PUBLIC' ? 'Public 广播' : '加密私信'}</span>
+                    <span>
+                      {m.body.attachments.length ? `📎 ${m.body.attachments.length} ` : ''}
+                      {totalCount > 0 ? `确认 ${confirmedCount}/${totalCount}` : ''}
+                    </span>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+
+        <article className="workspace-main">
+          {error && !newId && (
+            <p className="error" role="alert">
+              {error}
+            </p>
+          )}
+
+          {panel === 'contacts' ? (
+            <Contacts
+              write={card => compose(card)}
+              writePublic={() => compose(null, '', null, 'PUBLIC')}
+              onOpenHelp={setHelpTopic}
+              onToast={notify}
+            />
+          ) : panel === 'drafts' ? (
+            <div className="page-wrap">
+              <div className="page-header">
+                <div>
+                  <h2>草稿箱</h2>
+                  <p className="sub">草稿使用当前账号主密钥本地加密保存，按本地账号严格隔离</p>
+                </div>
+                <div className="page-actions">
+                  <HelpButton onClick={() => setHelpTopic('compose')} label="写信帮助" />
+                  <button type="button" className="primary" onClick={() => compose()}>
+                    + 新建邮件
+                  </button>
+                </div>
+              </div>
+              {!drafts.length && (
+                <div className="card-box tinted">
+                  <p className="muted" style={{ margin: 0 }}>暂无草稿</p>
+                </div>
+              )}
+              <div className="list-stack">
+                {drafts.map(([id, d]) => (
+                  <div key={id} className="card-box" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+                    <div style={{ minWidth: 0, flex: 1 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                        <span className={`badge ${d.kind === 'PUBLIC' ? 'badge-public' : 'badge-firefly'}`}>
+                          {d.kind === 'PUBLIC' ? '公共邮件' : '加密私信'}
+                        </span>
+                        <strong>{d.subject || '无主题'}</strong>
+                        {d.attachments.length > 0 && (
+                          <span className="muted" style={{ fontSize: 12 }}>
+                            📎 {d.attachments.length} 个附件
+                          </span>
+                        )}
+                      </div>
+                      <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
+                        收件人：{d.kind === 'PUBLIC' ? 'Public' : d.recipient ? '已填写收件人' : '未选收件人'}
+                      </div>
+                    </div>
+                    <div className="page-actions">
+                      <button type="button" className="soft-btn" onClick={() => run(() => editDraft(id, d))}>
+                        继续编辑
+                      </button>
+                      <button type="button" className="danger-link" onClick={() => run(() => removeDraft(id))}>
+                        删除草稿
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : panel === 'usb' ? (
+            <Usb ids={ids} admin={admin} onSync={refreshMail} onOpenHelp={setHelpTopic} />
+          ) : panel === 'identity' ? (
+            <IdentityWorkspace
+              selectedFp={selectedIdentityFp || sender}
+              onSelect={fp => setSelectedIdentityFp(fp)}
+              onDeleted={() => {
+                setSelected(null);
+                setDrafts([]);
+                setSent([]);
+                setMessages([]);
+                refreshMail().catch(e => setError(String(e)));
+              }}
+              onChange={(list, allRows) => {
+                setIds(list);
+                if (!list.some(id => id.pk_fp === sender)) setSender(list[0]?.pk_fp || '');
+                if (allRows) setHasUnbacked(allRows.some(([, , backedUp]) => !backedUp));
+                else refreshIdentityBackupFlag().catch(() => {});
+              }}
+              onNewIdentity={() => {
+                setNewId(true);
+                setError('');
+              }}
+              onOpenHelp={setHelpTopic}
+              onToast={notify}
+            />
+          ) : panel === 'reports' ? (
+            <div className="page-wrap">
+              <div className="page-header">
+                <div>
+                  <h2>传递报告</h2>
+                  <p className="sub">按本机已核验凭据展示逐收件人送达进度与 U 盘同步流水</p>
+                </div>
+                <div className="page-actions">
+                  <HelpButton onClick={() => setHelpTopic('reports')} label="报告说明" />
+                  <div className="tab-strip">
+                    <button
+                      type="button"
+                      className={reportTab === 'delivery' ? 'active' : ''}
+                      onClick={() => setReportTab('delivery')}
+                    >
+                      发件投递追踪
+                    </button>
+                    <button
+                      type="button"
+                      className={reportTab === 'logs' ? 'active' : ''}
+                      onClick={() => setReportTab('logs')}
+                    >
+                      同步流水日志
+                    </button>
+                  </div>
+                </div>
+              </div>
+              {!reportRows.length && !sent.length && (
+                <div className="card-box tinted">
+                  <p className="muted" style={{ margin: 0 }}>暂无记录</p>
+                </div>
+              )}
+              {reportTab === 'delivery' ? (
+                <div className="list-stack" style={{ gap: 12 }}>
+                  {sent
+                    .filter(m => m.delivery?.recipients.length)
+                    .map(m => (
+                      <section key={m.id} className="card-box">
+                        <h3 style={{ marginTop: 0, fontSize: 15 }}>{m.body.subject || '无主题'}</h3>
+                        <Delivery mail={m} resolve={resolveParty} />
+                      </section>
+                    ))}
+                  {!sent.some(m => m.delivery?.recipients.length) && reportRows.length > 0 && (
+                    <div className="card-box">
+                      {reportRows.map(([t, note], i) => (
+                        <p key={i} style={{ margin: '6px 0' }}>
+                          {new Date(t * 1000).toLocaleString()} · {note}
+                        </p>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="card-box">
+                  {!reportRows.length && <p className="muted" style={{ margin: 0 }}>暂无同步流水</p>}
+                  {reportRows.map(([t, note], i) => (
+                    <p key={i} style={{ margin: '8px 0', borderBottom: '1px solid #edf3ef', paddingBottom: 8 }}>
+                      <span className="muted">{new Date(t * 1000).toLocaleString()}</span> · {note}
+                    </p>
+                  ))}
+                </div>
+              )}
+            </div>
+          ) : panel === 'admin' && admin ? (
+            <div className="page-wrap list-stack" style={{ gap: 16 }}>
+              <div className="page-header" style={{ marginBottom: 4 }}>
+                <div>
+                  <h2>节点管理</h2>
+                  <p className="sub">配置节点拓扑角色、防 DoS 准入配额、黑名单与本机管理员授权</p>
+                </div>
+                <HelpButton onClick={() => setHelpTopic('admin')} label="节点管理帮助" />
+              </div>
+              <div className="card-box tinted">
+                <h3 style={{ marginTop: 0, fontSize: 15 }}>节点类型</h3>
+                <select
+                  className="field-select"
+                  value={role}
+                  onChange={e => {
+                    const nextRole = e.target.value;
+                    run(async () => {
+                      await invoke('set_role', { role: nextRole });
+                      setRole(nextRole);
+                      notify('节点类型已切换');
+                    });
+                  }}
+                >
+                  <option value="FIREFLY_NODE">萤火节点（居民终端 · 仅收发绑定身份与公共频道）</option>
+                  <option value="CORE_NODE">核心节点（社区集散站 · 全量汇聚与转发）</option>
+                </select>
+              </div>
+              <AdminPolicy />
+              <AdminAccounts />
+            </div>
+          ) : panel === 'compose' ? (
+            <section className="composer">
+              <div className="composer-top">
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                  <span className={`badge ${kind === 'PUBLIC' ? 'badge-public' : 'badge-firefly'}`}>
+                    {kind === 'PUBLIC' ? '新建公共邮件' : '新建邮件'}
+                  </span>
+                  <span className="muted" style={{ fontSize: 12.5 }}>
+                    {kind === 'PUBLIC'
+                      ? '明文广播至公共广场，上限 2 MiB，禁止附带视频'
+                      : '端到端 HPKE 加密私信，上限 20 MiB'}
+                  </span>
+                </div>
+                <div className="page-actions">
+                  <HelpButton onClick={() => setHelpTopic('compose')} label="写信帮助" />
+                  <button type="button" className="secondary" onClick={() => go('mail')}>
+                    返回邮箱
+                  </button>
+                </div>
+              </div>
+
+              <div className="composer-row">
+                <span className="composer-label">发件人</span>
+                <select value={sender} onChange={e => setSender(e.target.value)}>
+                  {!ids.length && <option value="">请选择启用的身份</option>}
+                  {ids.map(i => (
+                    <option key={i.pk_fp} value={i.pk_fp}>
+                      {i.nickname} · {shortId(i.pk_fp)}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="composer-row">
+                <span className="composer-label">收件人</span>
+                {kind === 'PUBLIC' ? (
+                  <div className="public-address">
+                    <span>
+                      <b>Public</b> <span style={{ fontSize: 12 }}>（社区公共广播固定频道，防留空误发）</span>
+                    </span>
+                    <span className="badge badge-public">已锁定</span>
+                  </div>
+                ) : (
+                  <Recipients contacts={contacts} chosen={chosen} change={setChosen} />
+                )}
+              </div>
+
+              <div className="composer-row">
+                <label className="composer-label" htmlFor="compose-subject">
+                  主题
+                </label>
+                <input
+                  id="compose-subject"
+                  placeholder="请输入邮件主题..."
+                  value={subject}
+                  onChange={e => setSubject(e.target.value)}
+                />
+              </div>
+
+              <div className="composer-editor-wrap">
+                <div className="composer-editor-head">
+                  <span>正文（支持安全子集 Markdown，禁用 HTML 与外链）</span>
+                  <span>自适应编辑区</span>
+                </div>
+                <textarea
+                  aria-label="正文"
+                  className="message-editor"
+                  placeholder="在此输入邮件正文..."
+                  value={text}
+                  onChange={e => setText(e.target.value)}
+                />
+              </div>
+
+              <div className="composer-footer">
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <label className="file-btn">
+                    📎 添加附件
+                    <input
+                      type="file"
+                      multiple
+                      accept={Object.keys(mime)
+                        .filter(ext => kind !== 'PUBLIC' || (ext !== 'mp4' && ext !== 'webm'))
+                        .map(x => '.' + x)
+                        .join(',')}
+                      onChange={e => {
+                        const picked = Array.from(e.target.files || []);
+                        if (picked.length) setFiles(old => [...old, ...picked]);
+                        e.target.value = '';
+                      }}
+                    />
+                  </label>
+                  {savedFiles.map((a, i) => (
+                    <span key={`saved-${i}`} className="badge badge-muted">
+                      {a.filename} ({a.size_bytes} B)
+                      <button
+                        type="button"
+                        onClick={() => setSavedFiles(old => old.filter((_, idx) => idx !== i))}
+                      >
+                        ×
+                      </button>
+                    </span>
+                  ))}
+                  {files.map((f, i) => (
+                    <span key={`new-${i}`} className="badge badge-muted">
+                      {f.name} ({f.size} B)
+                      <button type="button" onClick={() => setFiles(old => old.filter((_, idx) => idx !== i))}>
+                        ×
+                      </button>
+                    </span>
+                  ))}
+                </div>
+                <div className="page-actions">
+                  <button type="button" className="secondary" disabled={busy} onClick={() => run(saveDraft)}>
+                    保存草稿
+                  </button>
+                  <button
+                    type="button"
+                    className="primary"
+                    disabled={busy || !identity || (kind === 'DIRECT' && !chosen.length)}
+                    onClick={() => run(send)}
+                  >
+                    {kind === 'PUBLIC' ? '发送至 Public' : '发送'}
+                  </button>
+                </div>
+              </div>
+            </section>
+          ) : selected ? (
+            <div className="page-wrap">
+              <div className="reader-toolbar">
+                <div className="page-actions">
+                  {selected.sender && !isSelectedSenderMine && (
+                    <button
+                      type="button"
+                      className="primary"
+                      onClick={() => compose(selected.sender, '回复：' + selected.body.subject, selected.id)}
+                    >
+                      回复发件人
+                    </button>
+                  )}
+                  {showImportSenderBtn && selected.sender && (
+                    <button
+                      type="button"
+                      className="soft-btn"
+                      disabled={busy || isSelectedSenderKnown}
+                      onClick={() =>
+                        run(async () => {
+                          await invoke('import_contact', { card: selected.sender });
+                          await reloadContacts();
+                          notify('已将发件人导入联系人（未核验）');
+                        })
+                      }
+                    >
+                      {isSelectedSenderKnown ? '已在联系人中' : '添加发件人为联系人（未核验）'}
+                    </button>
+                  )}
+                </div>
+                {folder !== 'PUBLIC' && (
+                  <button
+                    type="button"
+                    className={confirmDelete ? 'danger' : 'danger-link'}
+                    onClick={() =>
+                      confirmDelete
+                        ? run(async () => {
+                            await invoke('delete_mail', {
+                              id: selected.id,
+                              owner: selected.owner,
+                              origin: folder === 'OUTBOX' ? 'SENT' : folder,
+                            });
+                            await refreshMail();
+                            setConfirmDelete(false);
+                            notify('已删除此本机归档');
+                          })
+                        : setConfirmDelete(true)
+                    }
+                  >
+                    {confirmDelete ? '确认删除此归档' : '删除'}
+                  </button>
+                )}
+              </div>
+
+              <div className="reader-title">
+                <span className={`badge ${selected.kind === 'PUBLIC' ? 'badge-public' : 'badge-firefly'}`}>
+                  {selected.kind === 'PUBLIC' ? 'PUBLIC' : '加密私信'}
+                </span>
+                <h2>{selected.body.subject || '无主题'}</h2>
+              </div>
+
+              <dl className="mail-meta">
+                <dt>发件人</dt>
+                <dd>
+                  {selected.sender ? (
+                    <>
+                      <strong>{resolveParty(selected.sender.pk_fp, selected.sender.nickname).name}</strong>
+                      <span className="mono muted">{shortId(selected.sender.pk_fp)}</span>
+                      {renderBadge(selected.sender.pk_fp)}
+                    </>
+                  ) : (
+                    '未记录'
+                  )}
+                </dd>
+                <dt>收件人</dt>
+                <dd>
+                  {selected.kind === 'PUBLIC' ? (
+                    <span className="badge badge-public">Public</span>
+                  ) : (
+                    selected.recipients.map(id => (
+                      <span key={id.pk_fp} title={id.pk_fp} style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                        <span>{resolveParty(id.pk_fp, id.nickname).name}</span>
+                        <span className="mono muted">{shortId(id.pk_fp)}</span>
+                        {renderBadge(id.pk_fp)}
+                      </span>
+                    ))
+                  )}
+                </dd>
+                <dt>发送时间</dt>
+                <dd>{time(selected.sent)}</dd>
+                {['INBOX', 'PUBLIC'].includes(folder) && (
+                  <>
+                    <dt>本机接收时间</dt>
+                    <dd>{time(selected.received)}</dd>
+                  </>
+                )}
+              </dl>
+
+              <Delivery mail={selected} resolve={resolveParty} />
+
+              <div className="body" dangerouslySetInnerHTML={{ __html: selected.html }} />
+
+              {selected.body.attachments.length > 0 && (
+                <div className="attachments-section">
+                  <strong style={{ fontSize: 12.5 }} className="muted">
+                    附件（{selected.body.attachments.length}）
+                  </strong>
+                  <div className="attachment-grid">
+                    {selected.body.attachments.map((a, i) => (
+                      <a
+                        key={i}
+                        className="attachment-card"
+                        download={a.filename}
+                        href={
+                          'data:application/octet-stream;base64,' +
+                          a.data_b64.replace(/-/g, '+').replace(/_/g, '/')
+                        }
+                      >
+                        <span>📄</span>
+                        <span>
+                          <strong style={{ display: 'block', fontSize: 13 }}>{a.filename}</strong>
+                          <small className="muted">{a.size_bytes} 字节 · 点击保存</small>
+                        </span>
+                      </a>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="empty">
+              <h2>选择一封邮件</h2>
+              <p className="muted">点击左侧列表阅读邮件，或使用顶部「新建邮件」「新建公共邮件」发信</p>
+            </div>
+          )}
+        </article>
+      </div>
+
+      {newId && (
+        <div className="overlay">
+          <form
+            role="dialog"
+            aria-modal="true"
+            aria-label="新建身份"
+            className="card"
+            onSubmit={e => {
+              e.preventDefault();
+              run(createIdentity);
+            }}
+          >
+            <h2>新建身份</h2>
+            <p className="muted" style={{ fontSize: 12.5, marginTop: 0 }}>
+              新建分身将自动生成独立的双公钥与 18 词中文助记词，创建后请记得备份。
+            </p>
+            <label>
+              身份昵称
+              <input
+                autoFocus
+                required
+                maxLength={64}
+                value={nickname}
+                onChange={e => setNickname(e.target.value)}
+              />
+            </label>
+            {error && (
+              <p className="error" role="alert">
+                {error}
+              </p>
+            )}
+            <div className="modal-actions">
+              <button
+                type="button"
+                className="secondary"
+                disabled={busy}
+                onClick={() => {
+                  setNewId(false);
+                  setError('');
+                  setNickname('');
+                }}
+              >
+                取消
+              </button>
+              <button className="primary" disabled={busy || !nickname.trim()}>
+                保存身份
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      <HelpModal topic={helpTopic} onClose={() => setHelpTopic(null)} />
+
+      {toast && (
+        <div className="toast" role="status">
+          {toast}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function App() {
+  const [account, setAccount] = useState('');
+  return account ? (
+    <Mailbox key={account} account={account} onLock={() => setAccount('')} />
+  ) : (
+    <Login onLogin={setAccount} />
+  );
+}
+
+createRoot(document.getElementById('root')!).render(<App />);

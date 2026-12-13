@@ -1,0 +1,41 @@
+{
+  "mail_id": "35c32bc344b73af344a8aaa48d456732dd425e5ed37fe2159303a82515f9b633",
+  "sender": {
+    "sender_evidence": 2,
+    "account_messages": 1,
+    "receipts": 2,
+    "relay": 1
+  },
+  "partial": {
+    "sender_evidence": 1,
+    "account_messages": 1,
+    "receipts": 0,
+    "relay": 0
+  },
+  "mother": {
+    "sender_evidence": 0,
+    "account_messages": 1,
+    "receipts": 1,
+    "relay": 1
+  },
+  "brother": {
+    "sender_evidence": 0,
+    "account_messages": 1,
+    "receipts": 2,
+    "relay": 1
+  },
+  "community": {
+    "sender_evidence": 0,
+    "account_messages": 0,
+    "receipts": 2,
+    "relay": 1
+  },
+  "core2": {
+    "generation": 3,
+    "roles": [
+      "EVIDENCE"
+    ],
+    "receipts": 2,
+    "ffm": 0
+  }
+}

@@ -1,0 +1,1044 @@
+//! Durable, two-generation removable-media snapshots.
+//! Callers must hold an exclusive per-volume session and authenticate imported records.
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use fs2::FileExt;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File, OpenOptions},
+    io::{Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+};
+
+const FORMAT: &str = "ffusb/3.1";
+const CHUNK: usize = 1024 * 1024;
+type Result<T> = std::result::Result<T, MediaError>;
+#[derive(Debug)]
+pub enum MediaError {
+    Io(std::io::Error),
+    Invalid(String),
+    ReadOnly,
+    Incomplete,
+    Conflict,
+    Space,
+}
+impl std::fmt::Display for MediaError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+impl std::error::Error for MediaError {}
+impl From<std::io::Error> for MediaError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+fn bad(s: &str) -> MediaError {
+    MediaError::Invalid(s.into())
+}
+fn hash(b: &[u8]) -> String {
+    hex::encode(Sha256::digest(b))
+}
+fn jcs<T: Serialize>(v: &T) -> Result<Vec<u8>> {
+    serde_jcs::to_vec(v).map_err(|_| bad("invalid JSON"))
+}
+fn parse<T: for<'a> Deserialize<'a>>(b: &[u8]) -> Result<T> {
+    serde_json::from_slice(b).map_err(|_| bad("invalid JSON"))
+}
+fn fp(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+fn regular(p: &Path) -> Result<()> {
+    let m = fs::symlink_metadata(p)?;
+    if !m.file_type().is_file() {
+        return Err(bad("not a regular file"));
+    }
+    Ok(())
+}
+fn directory(p: &Path) -> Result<()> {
+    let m = fs::symlink_metadata(p)?;
+    if !m.file_type().is_dir() {
+        return Err(bad("not a directory"));
+    }
+    Ok(())
+}
+fn read_limited(p: &Path, max: u64) -> Result<Vec<u8>> {
+    regular(p)?;
+    let f = File::open(p)?;
+    if f.metadata()?.len() > max {
+        return Err(bad("file exceeds limit"));
+    }
+    let mut b = Vec::new();
+    f.take(max + 1).read_to_end(&mut b)?;
+    if b.len() as u64 > max {
+        return Err(bad("file exceeds limit"));
+    }
+    Ok(b)
+}
+#[cfg(not(windows))]
+fn sync_dir(p: &Path) -> Result<()> {
+    File::open(p)?.sync_all()?;
+    Ok(())
+}
+// Windows cannot flush a directory through a standard file handle. File data is
+// flushed individually and final names are published via write-through moves.
+#[cfg(windows)]
+fn sync_dir(p: &Path) -> Result<()> {
+    directory(p)
+}
+
+#[cfg(not(windows))]
+fn publish_rename(source: &Path, destination: &Path) -> Result<()> {
+    Ok(fs::rename(source, destination)?)
+}
+
+#[cfg(windows)]
+fn publish_rename(source: &Path, destination: &Path) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MoveFileExW(source: *const u16, destination: *const u16, flags: u32) -> i32;
+    }
+    let wide = |path: &Path| -> Result<Vec<u16>> {
+        let mut value: Vec<_> = path.as_os_str().encode_wide().collect();
+        if value.contains(&0) {
+            return Err(bad("invalid path"));
+        }
+        value.push(0);
+        Ok(value)
+    };
+    let from = wide(source)?;
+    let to = wide(destination)?;
+    const REPLACE_EXISTING: u32 = 1;
+    const WRITE_THROUGH: u32 = 8;
+    // Both buffers are null-terminated and live for the duration of the call.
+    let moved = unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), REPLACE_EXISTING | WRITE_THROUGH) };
+    if moved == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
+fn write(p: &Path, b: &[u8]) -> Result<()> {
+    let mut f = OpenOptions::new().write(true).create_new(true).open(p)?;
+    f.write_all(b)?;
+    f.sync_all()?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct UsbConfig {
+    pub format: String,
+    pub usb_uuid: String,
+    pub owner_pk: String,
+    pub usb_type: String,
+    pub revision: u64,
+    pub bound_mail_fps: Vec<String>,
+    pub signature: String,
+}
+impl UsbConfig {
+    pub fn signed(
+        key: &SigningKey,
+        usb_type: &str,
+        revision: u64,
+        bound_mail_fps: Vec<String>,
+    ) -> Result<Self> {
+        let pk = key.verifying_key().to_bytes();
+        let mut id = b"FF_USB31".to_vec();
+        id.extend(pk);
+        let mut c = Self {
+            format: FORMAT.into(),
+            usb_uuid: hash(&id),
+            owner_pk: URL_SAFE_NO_PAD.encode(pk),
+            usb_type: usb_type.into(),
+            revision,
+            bound_mail_fps,
+            signature: String::new(),
+        };
+        c.validate_fields()?;
+        let mut msg = b"FF_USB_CFG31\0".to_vec();
+        msg.extend(c.unsigned()?);
+        c.signature = URL_SAFE_NO_PAD.encode(key.sign(&msg).to_bytes());
+        Ok(c)
+    }
+    fn unsigned(&self) -> Result<Vec<u8>> {
+        let mut v = serde_json::to_value(self).map_err(|_| bad("config"))?;
+        v.as_object_mut().unwrap().remove("signature");
+        jcs(&v)
+    }
+    fn validate_fields(&self) -> Result<()> {
+        if self.format != FORMAT
+            || self.revision == 0
+            || self.revision > 9_007_199_254_740_991
+            || !matches!(self.usb_type.as_str(), "FIREFLY_NODE" | "CORE_NODE")
+            || (self.usb_type == "CORE_NODE" && !self.bound_mail_fps.is_empty())
+            || self.bound_mail_fps.iter().any(|s| !fp(s))
+            || self.bound_mail_fps.windows(2).any(|w| w[0] >= w[1])
+        {
+            return Err(bad("config fields"));
+        }
+        Ok(())
+    }
+    pub fn verify(&self) -> Result<()> {
+        self.validate_fields()?;
+        let pk: [u8; 32] = URL_SAFE_NO_PAD
+            .decode(&self.owner_pk)
+            .map_err(|_| bad("owner key"))?
+            .try_into()
+            .map_err(|_| bad("owner key"))?;
+        if URL_SAFE_NO_PAD.encode(pk) != self.owner_pk {
+            return Err(bad("owner key encoding"));
+        }
+        let mut id = b"FF_USB31".to_vec();
+        id.extend(pk);
+        if hash(&id) != self.usb_uuid {
+            return Err(bad("usb uuid"));
+        }
+        let sig = URL_SAFE_NO_PAD
+            .decode(&self.signature)
+            .map_err(|_| bad("signature"))?;
+        let sig = Signature::from_slice(&sig).map_err(|_| bad("signature"))?;
+        let mut msg = b"FF_USB_CFG31\0".to_vec();
+        msg.extend(self.unsigned()?);
+        VerifyingKey::from_bytes(&pk)
+            .map_err(|_| bad("key"))?
+            .verify(&msg, &sig)
+            .map_err(|_| bad("signature"))
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Commit {
+    pub format: String,
+    pub usb_uuid: String,
+    pub generation: u64,
+    pub commit_id: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Stream {
+    pub name: String,
+    pub bytes: u64,
+    pub lines: u64,
+    pub chunks: Vec<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Manifest {
+    pub format: String,
+    pub usb_uuid: String,
+    pub generation: u64,
+    pub parent_commit: Option<String>,
+    pub config_hash: String,
+    pub streams: Vec<Stream>,
+}
+#[derive(Debug, Clone, Default)]
+pub struct Snapshot {
+    pub users: Vec<Value>,
+    pub index: Vec<Value>,
+    pub receipts: Vec<Value>,
+    pub payloads: BTreeMap<String, Vec<u8>>,
+}
+#[derive(Debug, Clone)]
+pub struct Recovered {
+    pub commit: Commit,
+    pub config: UsbConfig,
+    pub config_bytes: Vec<u8>,
+    pub snapshot: Snapshot,
+    pub read_only: bool,
+}
+fn line_key(v: &Value, stream: &str) -> Result<String> {
+    let s = match stream {
+        "users" => v.get("pk_fp").and_then(Value::as_str),
+        "index" => v
+            .get("header")
+            .and_then(|h| h.get("mail_id"))
+            .and_then(Value::as_str),
+        "receipts" => None,
+        _ => None,
+    };
+    if stream == "receipts" {
+        let a = v
+            .get("target_mail_id")
+            .and_then(Value::as_str)
+            .ok_or(bad("receipt id"))?;
+        let b = v
+            .get("receiver_fp")
+            .and_then(Value::as_str)
+            .ok_or(bad("receipt fp"))?;
+        if !fp(a) || !fp(b) {
+            return Err(bad("receipt key"));
+        }
+        return Ok(format!("{a}:{b}"));
+    }
+    let s = s.ok_or(bad("record key"))?;
+    if !fp(s) {
+        return Err(bad("record key"));
+    }
+    Ok(s.into())
+}
+fn payload_path(base: &Path, id: &str) -> Result<PathBuf> {
+    if !fp(id) {
+        return Err(bad("payload id"));
+    }
+    let d = base.join("payloads");
+    directory(&d)?;
+    let d = d.join(&id[..2]);
+    directory(&d)?;
+    Ok(d.join(format!("{id}.ffm")))
+}
+fn check_index(v: &Value, payloads: &BTreeMap<String, Vec<u8>>) -> Result<()> {
+    let role = v.get("role").and_then(Value::as_str).ok_or(bad("role"))?;
+    let h = v.get("header").ok_or(bad("header"))?;
+    if v.as_object().map(|o| o.len()) != Some(2) || !matches!(role, "CARRY" | "EVIDENCE") {
+        return Err(bad("index row"));
+    }
+    let id = line_key(v, "index")?;
+    if role == "CARRY" {
+        let p = payloads.get(&id).ok_or(bad("missing payload"))?;
+        if h.get("payload_size").and_then(Value::as_u64) != Some(p.len() as u64)
+            || h.get("payload_hash").and_then(Value::as_str) != Some(hash(p).as_str())
+        {
+            return Err(bad("payload mismatch"));
+        }
+    }
+    Ok(())
+}
+fn decode_rows(bytes: &[u8], name: &str) -> Result<Vec<Value>> {
+    if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+        return Err(bad("unterminated stream"));
+    }
+    let mut out = Vec::new();
+    let mut prev = None;
+    for line in bytes
+        .split(|b| *b == b'\n')
+        .take(bytes.iter().filter(|b| **b == b'\n').count())
+    {
+        let limit = match name {
+            "users" => 2048,
+            "index" => 32768,
+            _ => 1024,
+        };
+        if line.len() + 1 > limit {
+            return Err(bad("oversize row"));
+        }
+        let v: Value = parse(line)?;
+        if jcs(&v)? != line {
+            return Err(bad("non-canonical or duplicate JSON fields"));
+        }
+        let k = line_key(&v, name)?;
+        if prev.as_ref().is_some_and(|p: &String| p >= &k) {
+            return Err(bad("unsorted or duplicate"));
+        }
+        prev = Some(k);
+        out.push(v);
+    }
+    Ok(out)
+}
+fn rows(v: &[Value], name: &str) -> Result<Vec<u8>> {
+    let mut pairs = BTreeMap::new();
+    for row in v {
+        let k = line_key(row, name)?;
+        if let Some(old) = pairs.insert(k, row) {
+            if old != row {
+                return Err(MediaError::Conflict);
+            }
+        }
+    }
+    let mut b = Vec::new();
+    for row in pairs.values() {
+        let x = jcs(row)?;
+        let limit = match name {
+            "users" => 2048,
+            "index" => 32768,
+            _ => 1024,
+        };
+        if x.len() + 1 > limit {
+            return Err(bad("oversize row"));
+        }
+        b.extend(x);
+        b.push(b'\n');
+    }
+    Ok(b)
+}
+fn load(root: &Path, c: &Commit) -> Result<Recovered> {
+    if c.format != FORMAT || !fp(&c.usb_uuid) || !fp(&c.commit_id) || c.generation == 0 {
+        return Err(bad("commit"));
+    }
+    let dir = root.join(format!("gen_{:06}", c.generation));
+    directory(&dir)?;
+    directory(&dir.join("meta"))?;
+    let mb = read_limited(&dir.join("manifest.json"), CHUNK as u64)?;
+    if mb.len() > CHUNK || hash(&mb) != c.commit_id {
+        return Err(bad("manifest hash"));
+    }
+    let m: Manifest = parse(&mb)?;
+    if jcs(&m)? != mb
+        || m.format != FORMAT
+        || m.usb_uuid != c.usb_uuid
+        || m.generation != c.generation
+        || (m.generation == 1 && m.parent_commit.is_some())
+        || (m.generation > 1 && !m.parent_commit.as_ref().is_some_and(|x| fp(x)))
+    {
+        return Err(bad("manifest"));
+    }
+    let cb = read_limited(&dir.join("usb_config.json"), CHUNK as u64)?;
+    if hash(&cb) != m.config_hash {
+        return Err(bad("config hash"));
+    }
+    let config: UsbConfig = parse(&cb)?;
+    config.verify()?;
+    if config.usb_uuid != c.usb_uuid {
+        return Err(bad("config identity"));
+    }
+    if m.streams.len() != 3 {
+        return Err(bad("streams"));
+    }
+    let mut sets = Vec::new();
+    for (s, n) in m.streams.iter().zip(["users", "index", "receipts"]) {
+        if s.name != format!("meta/{n}.jsonl") {
+            return Err(bad("stream name"));
+        }
+        if s.bytes > 128 * CHUNK as u64 {
+            return Err(bad("stream exceeds implementation limit"));
+        }
+        let b = read_limited(&dir.join(&s.name), 128 * CHUNK as u64)?;
+        if s.bytes != b.len() as u64 || s.chunks != b.chunks(CHUNK).map(hash).collect::<Vec<_>>() {
+            return Err(bad("stream hash"));
+        }
+        let r = decode_rows(&b, n)?;
+        if s.lines != r.len() as u64 {
+            return Err(bad("stream count"));
+        }
+        sets.push(r);
+    }
+    let receipts = sets.pop().unwrap();
+    let index = sets.pop().unwrap();
+    let users = sets.pop().unwrap();
+    let mut payloads = BTreeMap::new();
+    let mut total_payload = 0usize;
+    for row in &index {
+        if row.get("role").and_then(Value::as_str) == Some("CARRY") {
+            let id = line_key(row, "index")?;
+            let p = read_limited(&payload_path(&dir, &id)?, 20 * CHUNK as u64)?;
+            total_payload = total_payload
+                .checked_add(p.len())
+                .ok_or(bad("payload total"))?;
+            if total_payload > 256 * CHUNK {
+                return Err(bad("snapshot exceeds implementation limit"));
+            }
+            payloads.insert(id, p);
+        }
+        check_index(row, &payloads)?;
+    }
+    Ok(Recovered {
+        commit: c.clone(),
+        config,
+        config_bytes: cb,
+        snapshot: Snapshot {
+            users,
+            index,
+            receipts,
+            payloads,
+        },
+        read_only: false,
+    })
+}
+/// Verify the current record; if invalid, use only a fully verified previous record, read-only.
+pub fn recover(root: &Path) -> Result<Recovered> {
+    directory(root)?;
+    if let Ok(c) =
+        read_limited(&root.join("COMMIT.json"), CHUNK as u64).and_then(|b| parse::<Commit>(&b))
+    {
+        if let Ok(r) = load(root, &c) {
+            return Ok(r);
+        }
+    }
+    if let Ok(c) =
+        read_limited(&root.join("COMMIT.prev"), CHUNK as u64).and_then(|b| parse::<Commit>(&b))
+    {
+        if let Ok(mut r) = load(root, &c) {
+            r.read_only = true;
+            return Ok(r);
+        }
+    }
+    Err(bad("no verified commit"))
+}
+/// Merge authenticated input while preserving every existing record. Conflicting keys stop publication.
+pub fn merge(base: &Snapshot, delta: &Snapshot) -> Result<Snapshot> {
+    let mut out = base.clone();
+    for (old, new, n) in [
+        (&mut out.users, &delta.users, "users"),
+        (&mut out.index, &delta.index, "index"),
+        (&mut out.receipts, &delta.receipts, "receipts"),
+    ] {
+        let mut map: BTreeMap<String, &Value> = BTreeMap::new();
+        for v in old.iter().chain(new.iter()) {
+            let k = line_key(v, n)?;
+            if let Some(prev) = map.get(&k) {
+                if *prev != v {
+                    if n == "index"
+                        && prev.get("header") == v.get("header")
+                        && matches!(
+                            (
+                                prev.get("role").and_then(Value::as_str),
+                                v.get("role").and_then(Value::as_str)
+                            ),
+                            (Some("CARRY"), Some("EVIDENCE")) | (Some("EVIDENCE"), Some("CARRY"))
+                        )
+                    {
+                        if v.get("role").and_then(Value::as_str) == Some("CARRY") {
+                            map.insert(k, v);
+                        }
+                    } else {
+                        return Err(MediaError::Conflict);
+                    }
+                }
+            } else {
+                map.insert(k, v);
+            }
+        }
+        *old = map.into_values().cloned().collect();
+    }
+    for (id, p) in &delta.payloads {
+        if let Some(old) = out.payloads.insert(id.clone(), p.clone()) {
+            if old != *p {
+                return Err(MediaError::Conflict);
+            }
+        }
+    }
+    for v in &out.index {
+        check_index(v, &out.payloads)?;
+    }
+    Ok(out)
+}
+/// A carried payload may be removed only after checking every recipient's signed receipt.
+fn validate_retention(old: &Snapshot, new: &Snapshot) -> Result<()> {
+    for (name, prior, next) in [
+        ("users", &old.users, &new.users),
+        ("receipts", &old.receipts, &new.receipts),
+    ] {
+        let map: BTreeMap<_, _> = next
+            .iter()
+            .map(|v| Ok((line_key(v, name)?, v)))
+            .collect::<Result<_>>()?;
+        for v in prior {
+            if map.get(&line_key(v, name)?) != Some(&v) {
+                return Err(bad("prior evidence removed"));
+            }
+        }
+    }
+    let identities: BTreeMap<String, crate::protocol::PublicIdentity> = new
+        .users
+        .iter()
+        .map(|v| {
+            let x: crate::protocol::PublicIdentity =
+                serde_json::from_value(v.clone()).map_err(|_| bad("identity"))?;
+            Ok((x.pk_fp.clone(), x))
+        })
+        .collect::<Result<_>>()?;
+    let index: BTreeMap<_, _> = new
+        .index
+        .iter()
+        .map(|v| Ok((line_key(v, "index")?, v)))
+        .collect::<Result<_>>()?;
+    for v in &old.index {
+        let id = line_key(v, "index")?;
+        let after = index.get(&id).ok_or(bad("prior header removed"))?;
+        if *after == v {
+            continue;
+        }
+        if v.get("role").and_then(Value::as_str) != Some("CARRY")
+            || after.get("role").and_then(Value::as_str) != Some("EVIDENCE")
+            || v.get("header") != after.get("header")
+        {
+            return Err(MediaError::Conflict);
+        }
+        let header: crate::protocol::Header =
+            serde_json::from_value(v["header"].clone()).map_err(|_| bad("header"))?;
+        if header.recipient_type != "DIRECT" || header.recipient_fps.is_empty() {
+            return Err(bad("no receipt quorum"));
+        }
+        let sender = identities
+            .get(&header.sender_fp)
+            .ok_or(bad("sender missing"))?;
+        for recipient in &header.recipient_fps {
+            let receiver = identities.get(recipient).ok_or(bad("receiver missing"))?;
+            let mut valid = false;
+            for r in &new.receipts {
+                if let Ok(receipt) = serde_json::from_value::<crate::protocol::Receipt>(r.clone()) {
+                    if receipt.target_mail_id == id
+                        && receipt.receiver_fp == *recipient
+                        && crate::protocol::verify_receipt(&receipt, &header, sender, receiver)
+                            .is_ok()
+                    {
+                        valid = true;
+                        break;
+                    }
+                }
+            }
+            if !valid {
+                return Err(bad("receipt quorum incomplete"));
+            }
+        }
+    }
+    for v in &new.index {
+        check_index(v, &new.payloads)?;
+    }
+    Ok(())
+}
+
+/// Known configuration revision and digest must be persisted by the caller per usb_uuid.
+pub fn check_known_config(config_bytes: &[u8], known: Option<(u64, String)>) -> Result<()> {
+    let c: UsbConfig = parse(config_bytes)?;
+    c.verify()?;
+    if let Some((rev, digest)) = known {
+        if c.revision < rev || (c.revision == rev && hash(config_bytes) != digest) {
+            return Err(MediaError::Conflict);
+        }
+    }
+    Ok(())
+}
+/// Owner changes require the caller to prove the account is still unlocked immediately before publication.
+/// Visitors pass None and the old config is copied byte for byte.
+pub fn publish<F: Fn() -> bool>(
+    root: &Path,
+    previous: Option<&Recovered>,
+    initial_or_owner_config: Option<&[u8]>,
+    snapshot: &Snapshot,
+    fully_scanned: bool,
+    owner_unlocked: F,
+) -> Result<Commit> {
+    directory(root)?;
+    let lock_path = root.join(".firefly.lock");
+    if let Ok(meta) = fs::symlink_metadata(&lock_path) {
+        if !meta.file_type().is_file() {
+            return Err(bad("invalid lock file"));
+        }
+    }
+    let lock = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(lock_path)?;
+    lock.try_lock_exclusive()?;
+    let mut required = (CHUNK as u64) * 2;
+    for (name, values) in [
+        ("users", &snapshot.users),
+        ("index", &snapshot.index),
+        ("receipts", &snapshot.receipts),
+    ] {
+        required = required
+            .checked_add(rows(values, name)?.len() as u64)
+            .ok_or(MediaError::Space)?;
+    }
+    for row in &snapshot.index {
+        if row.get("role").and_then(Value::as_str) == Some("CARRY") {
+            let id = line_key(row, "index")?;
+            let p = snapshot.payloads.get(&id).ok_or(bad("missing payload"))?;
+            if p.len() > 20 * CHUNK {
+                return Err(bad("payload size"));
+            }
+            required = required
+                .checked_add(p.len() as u64)
+                .ok_or(MediaError::Space)?;
+        }
+    }
+    if fs2::available_space(root)? < required {
+        return Err(MediaError::Space);
+    }
+    if !fully_scanned {
+        return Err(MediaError::Incomplete);
+    }
+    if previous.is_some_and(|p| p.read_only) {
+        return Err(MediaError::ReadOnly);
+    }
+    let config_bytes = match (previous, initial_or_owner_config) {
+        (Some(p), None) => p.config_bytes.clone(),
+        (_, Some(b)) => b.to_vec(),
+        _ => return Err(bad("initial config required")),
+    };
+    let config: UsbConfig = parse(&config_bytes)?;
+    config.verify()?;
+    if let Some(p) = previous {
+        let current = recover(root)?;
+        if current.read_only || current.commit != p.commit {
+            return Err(MediaError::Conflict);
+        }
+        if initial_or_owner_config.is_some()
+            && (config.usb_uuid != p.config.usb_uuid
+                || config.owner_pk != p.config.owner_pk
+                || config.revision != p.config.revision + 1
+                || !owner_unlocked())
+        {
+            return Err(bad("owner authorization"));
+        }
+    }
+    if let Some(p) = previous {
+        validate_retention(&p.snapshot, snapshot)?;
+    }
+    let generation = previous.map_or(1, |p| p.commit.generation + 1);
+    let parent = previous.map(|p| p.commit.commit_id.clone());
+    // Preserve interrupted candidates without allowing their names to block a retry.
+    // A verified previous commit is required before touching an existing artifact.
+    let stage = root.join(".staging");
+    let next = root.join(format!("gen_{generation:06}"));
+    for candidate in [
+        &stage,
+        &next,
+        &root.join("COMMIT.tmp"),
+        &root.join("COMMIT.prev.tmp"),
+        &root.join(".firefly-ready"),
+    ] {
+        if candidate.exists() {
+            if previous.is_none() {
+                return Err(MediaError::Conflict);
+            }
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|_| bad("clock"))?
+                .as_nanos();
+            let name = candidate.file_name().unwrap().to_string_lossy();
+            let orphan = root.join(format!(".orphan-{stamp}-{name}"));
+            publish_rename(candidate, &orphan)?;
+            sync_dir(root)?;
+        }
+    }
+    fs::create_dir(&stage)?;
+    fs::create_dir(stage.join("meta"))?;
+    fs::create_dir(stage.join("payloads"))?;
+    let result = (|| -> Result<Commit> {
+        write(&stage.join("usb_config.json"), &config_bytes)?;
+        let mut streams = Vec::new();
+        for (name, values) in [
+            ("users", &snapshot.users),
+            ("index", &snapshot.index),
+            ("receipts", &snapshot.receipts),
+        ] {
+            let b = rows(values, name)?;
+            let filename = format!("meta/{name}.jsonl");
+            write(&stage.join(&filename), &b)?;
+            streams.push(Stream {
+                name: filename,
+                bytes: b.len() as u64,
+                lines: values.len() as u64,
+                chunks: b.chunks(CHUNK).map(hash).collect(),
+            });
+        }
+        for row in &snapshot.index {
+            check_index(row, &snapshot.payloads)?;
+            if row.get("role").and_then(Value::as_str) == Some("CARRY") {
+                let id = line_key(row, "index")?;
+                let bucket = stage.join("payloads").join(&id[..2]);
+                if !bucket.exists() {
+                    fs::create_dir(&bucket)?;
+                }
+                write(&bucket.join(format!("{id}.ffm")), &snapshot.payloads[&id])?;
+                sync_dir(&bucket)?;
+            }
+        }
+        sync_dir(&stage.join("meta"))?;
+        sync_dir(&stage.join("payloads"))?;
+        let m = Manifest {
+            format: FORMAT.into(),
+            usb_uuid: config.usb_uuid.clone(),
+            generation,
+            parent_commit: parent,
+            config_hash: hash(&config_bytes),
+            streams,
+        };
+        let mb = jcs(&m)?;
+        if mb.len() > CHUNK {
+            return Err(bad("manifest exceeds 1 MiB"));
+        }
+        write(&stage.join("manifest.json"), &mb)?;
+        sync_dir(&stage)?;
+        let c = Commit {
+            format: FORMAT.into(),
+            usb_uuid: config.usb_uuid.clone(),
+            generation,
+            commit_id: hash(&mb),
+        };
+        let next = root.join(format!("gen_{generation:06}"));
+        if next.exists() {
+            return Err(MediaError::Conflict);
+        }
+        publish_rename(&stage, &next)?;
+        sync_dir(root)?;
+        load(root, &c)?;
+        // Test hook: the marker is deliberately on the same volume; remove it to release.
+        if std::env::var_os("FIREFLY_MEDIA_PAUSE_BEFORE_COMMIT").is_some() {
+            let marker = root.join(".firefly-ready");
+            write(
+                &marker,
+                b"candidate verified; release by removing this file\n",
+            )?;
+            sync_dir(root)?;
+            while marker.exists() {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+        if let Some(p) = previous {
+            let now = recover(root)?;
+            if now.read_only || now.commit != p.commit {
+                return Err(MediaError::Conflict);
+            }
+            if initial_or_owner_config.is_some() && !owner_unlocked() {
+                return Err(bad("owner session ended"));
+            }
+            let tmp = root.join("COMMIT.prev.tmp");
+            write(&tmp, &jcs(&p.commit)?)?;
+            publish_rename(&tmp, &root.join("COMMIT.prev"))?;
+            sync_dir(root)?;
+        } else if root.join("COMMIT.json").exists() {
+            return Err(MediaError::Conflict);
+        }
+        let tmp = root.join("COMMIT.tmp");
+        write(&tmp, &jcs(&c)?)?;
+        publish_rename(&tmp, &root.join("COMMIT.json"))?;
+        sync_dir(root)?;
+        let verified = recover(root)?;
+        if verified.read_only || verified.commit != c {
+            return Err(bad("published commit verification"));
+        }
+        Ok(c)
+    })();
+    // Preserve failed staging and unpublished candidates as evidence. Never infer publication from their presence.
+    result
+}
+/// Read a bounded batch from a single metadata stream. Persist the returned cursor atomically
+/// with the caller's accepted records; reset it whenever commit_id changes.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Cursor {
+    pub commit_id: String,
+    pub next_byte: u64,
+    pub lines: u64,
+    pub skipping: bool,
+    #[serde(default)]
+    pub partial: Vec<u8>,
+}
+#[derive(Debug)]
+pub struct Batch {
+    pub rows: Vec<Vec<u8>>,
+    pub cursor: Cursor,
+    pub bytes: usize,
+    pub physical_lines: usize,
+    pub has_more: bool,
+}
+pub fn scan(
+    root: &Path,
+    commit: &Commit,
+    stream: &str,
+    cursor: &Cursor,
+    max_bytes: usize,
+    max_lines: usize,
+) -> Result<Batch> {
+    if !matches!(stream, "users" | "index" | "receipts") || max_bytes == 0 || max_lines == 0 {
+        return Err(bad("scan arguments"));
+    }
+    if !cursor.commit_id.is_empty() && cursor.commit_id != commit.commit_id {
+        return Err(MediaError::Conflict);
+    }
+    let d = root.join(format!("gen_{:06}", commit.generation));
+    directory(&d)?;
+    directory(&d.join("meta"))?;
+    let path = d.join(format!("meta/{stream}.jsonl"));
+    regular(&path)?;
+    let mut f = File::open(path)?;
+    let size = f.metadata()?.len();
+    if cursor.next_byte > size {
+        return Err(bad("cursor"));
+    }
+    f.seek(SeekFrom::Start(cursor.next_byte))?;
+    let cap = max_bytes.min((size - cursor.next_byte) as usize);
+    let mut buf = vec![0; cap];
+    f.read_exact(&mut buf)?;
+    let limit = match stream {
+        "users" => 2048,
+        "index" => 32768,
+        _ => 1024,
+    };
+    let mut out = Vec::new();
+    let mut partial = cursor.partial.clone();
+    if partial.len() >= limit || (cursor.skipping && !partial.is_empty()) {
+        return Err(bad("cursor partial"));
+    }
+    let mut count = 0;
+    let mut consumed = 0;
+    let mut skipping = cursor.skipping;
+    for &byte in &buf {
+        consumed += 1;
+        if byte == b'\n' {
+            if !skipping {
+                out.push(std::mem::take(&mut partial));
+            } else {
+                partial.clear();
+            }
+            skipping = false;
+            count += 1;
+            if count == max_lines {
+                break;
+            }
+        } else if !skipping {
+            partial.push(byte);
+            if partial.len() >= limit {
+                partial.clear();
+                skipping = true;
+            }
+        }
+    }
+    let next = cursor.next_byte + consumed as u64;
+    if next == size && (!partial.is_empty() || skipping) {
+        return Err(bad("unterminated stream"));
+    }
+    Ok(Batch {
+        rows: out,
+        cursor: Cursor {
+            commit_id: commit.commit_id.clone(),
+            next_byte: next,
+            lines: cursor.lines + count as u64,
+            skipping,
+            partial,
+        },
+        bytes: consumed,
+        physical_lines: count,
+        has_more: next < size,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn commits_preserve_data_and_fall_back_read_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let key = SigningKey::from_bytes(&[7u8; 32]);
+        let cfg = UsbConfig::signed(&key, "FIREFLY_NODE", 1, vec![]).unwrap();
+        let cb = jcs(&cfg).unwrap();
+        let empty = Snapshot::default();
+        let a = publish(tmp.path(), None, Some(&cb), &empty, true, || true).unwrap();
+        let r = recover(tmp.path()).unwrap();
+        assert_eq!(r.commit, a);
+        assert!(!r.read_only);
+        let b = publish(tmp.path(), Some(&r), None, &empty, true, || false).unwrap();
+        assert_eq!(b.generation, 2);
+        fs::write(tmp.path().join("COMMIT.json"), b"broken").unwrap();
+        let fallback = recover(tmp.path()).unwrap();
+        assert_eq!(fallback.commit, a);
+        assert!(fallback.read_only);
+        assert!(matches!(
+            publish(tmp.path(), Some(&fallback), None, &empty, true, || false),
+            Err(MediaError::ReadOnly)
+        ));
+    }
+    #[test]
+    fn damaged_current_generation_falls_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let config = UsbConfig::signed(&key, "FIREFLY_NODE", 1, vec![]).unwrap();
+        let base = Snapshot::default();
+        let c = publish(
+            tmp.path(),
+            None,
+            Some(&jcs(&config).unwrap()),
+            &base,
+            true,
+            || true,
+        )
+        .unwrap();
+        let prev = recover(tmp.path()).unwrap();
+        publish(tmp.path(), Some(&prev), None, &base, true, || false).unwrap();
+        fs::write(tmp.path().join("gen_000002/meta/users.jsonl"), b"damage\n").unwrap();
+        let got = recover(tmp.path()).unwrap();
+        assert_eq!(got.commit, c);
+        assert!(got.read_only);
+    }
+    #[test]
+    fn refuses_unproved_payload_removal() {
+        let id = "1".repeat(64);
+        let payload = b"message".to_vec();
+        let header = serde_json::json!({"mail_id":id,"payload_size":payload.len(),"payload_hash":hash(&payload)});
+        let mut old = Snapshot::default();
+        old.index
+            .push(serde_json::json!({"role":"CARRY","header":header}));
+        old.payloads.insert(id.clone(), payload);
+        let mut newer = old.clone();
+        newer.index[0]["role"] = Value::String("EVIDENCE".into());
+        newer.payloads.clear();
+        assert!(validate_retention(&old, &newer).is_err());
+    }
+    #[test]
+    fn cursor_carries_valid_long_line_across_batches() {
+        let t = tempfile::tempdir().unwrap();
+        let key = SigningKey::from_bytes(&[9; 32]);
+        let config = UsbConfig::signed(&key, "FIREFLY_NODE", 1, vec![]).unwrap();
+        let commit = publish(
+            t.path(),
+            None,
+            Some(&jcs(&config).unwrap()),
+            &Snapshot::default(),
+            true,
+            || true,
+        )
+        .unwrap();
+        let bytes = format!("{}\n{}\n", "x".repeat(1500), "z".repeat(3000));
+        fs::write(t.path().join("gen_000001/meta/users.jsonl"), bytes).unwrap();
+        let mut cursor = Cursor::default();
+        let mut found = Vec::new();
+        loop {
+            let b = scan(t.path(), &commit, "users", &cursor, 500, 1).unwrap();
+            found.extend(b.rows);
+            cursor = b.cursor;
+            if !b.has_more {
+                break;
+            }
+        }
+        assert_eq!(found, vec![vec![b'x'; 1500]]);
+        assert_eq!(cursor.lines, 2);
+    }
+    #[test]
+    fn config_tampering_and_rollback_rejected() {
+        let key = SigningKey::from_bytes(&[2u8; 32]);
+        let c = UsbConfig::signed(&key, "FIREFLY_NODE", 1, vec![]).unwrap();
+        let b = jcs(&c).unwrap();
+        check_known_config(&b, Some((1, hash(&b)))).unwrap();
+        assert!(check_known_config(&b, Some((2, hash(&b)))).is_err());
+        let mut changed = c;
+        changed.revision = 2;
+        assert!(changed.verify().is_err());
+    }
+    #[test]
+    fn skip_oversized_line_in_bounded_batches() {
+        let tmp = tempfile::tempdir().unwrap();
+        let key = SigningKey::from_bytes(&[8; 32]);
+        let c = UsbConfig::signed(&key, "FIREFLY_NODE", 1, vec![]).unwrap();
+        let commit = publish(
+            tmp.path(),
+            None,
+            Some(&jcs(&c).unwrap()),
+            &Snapshot::default(),
+            true,
+            || true,
+        )
+        .unwrap();
+        let p = tmp.path().join("gen_000001/meta/users.jsonl");
+        fs::write(p, format!("{}\nvalid\n", "x".repeat(3000))).unwrap();
+        let mut cur = Cursor::default();
+        let mut lines = Vec::new();
+        loop {
+            let b = scan(tmp.path(), &commit, "users", &cur, 2100, 10).unwrap();
+            lines.extend(b.rows);
+            cur = b.cursor;
+            if !b.has_more {
+                break;
+            }
+        }
+        assert_eq!(lines, vec![b"valid".to_vec()]);
+    }
+}

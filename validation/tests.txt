@@ -1,0 +1,39 @@
+    Blocking waiting for file lock on build directory
+    Finished `release` profile [optimized] target(s) in 28.10s
+     Running unittests src/lib.rs (target/release/build/firefly-mail/b6880c1b8bb71ac8/out/firefly_mail-b6880c1b8bb71ac8)
+
+running 13 tests
+test media::tests::config_tampering_and_rollback_rejected ... ok
+test media::tests::refuses_unproved_payload_removal ... ok
+test protocol::tests::frozen_two_recipient_vector ... ok
+test protocol::tests::jcs_rfc8785_key_order_and_numbers ... ok
+test protocol::tests::rfc9180_a_2_1_base_decrypt ... ok
+test media::tests::skip_oversized_line_in_bounded_batches ... ok
+test media::tests::cursor_carries_valid_long_line_across_batches ... ok
+test scan_session::tests::corrupted_block_does_not_advance_cursor ... ok
+test media::tests::commits_preserve_data_and_fall_back_read_only ... ok
+test media::tests::damaged_current_generation_falls_back ... ok
+test scan_session::tests::restart_reaches_record_2001_and_blocks_publication ... ok
+test node::tests::isolated_encrypted_accounts_and_durable_deletion ... ok
+test protocol::tests::direct_two_recipient_round_trip_and_receipt ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.01s
+
+     Running unittests src/bin/family_letter.rs (target/release/build/firefly-mail/eeb77973afb42d6b/out/family_letter-eeb77973afb42d6b)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/media_image.rs (target/release/build/firefly-mail/c6591aeaecace924/out/media_image-c6591aeaecace924)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests firefly_mail
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

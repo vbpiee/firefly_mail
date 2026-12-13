@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="zh-Hans">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; connect-src 'none'; form-action 'none'">
+<title>萤火之光 · 离线名片核验</title>
+<style>
+  body{font:16px/1.6 system-ui,sans-serif;color:#173b30;background:#f0f5f1;margin:0}
+  main{max-width:36rem;margin:auto;padding:1.25rem}label,textarea,button{display:block;margin:.6rem 0}
+  textarea{box-sizing:border-box;width:100%;font:inherit}button{font:inherit;padding:.4rem .8rem}
+  dd{margin:0 0 .6rem;overflow-wrap:anywhere}dt{font-weight:600}
+  #error{color:#942a22}
+</style>
+<main>
+<h1>离线名片核验</h1>
+<p>当面扫描对方出示的名片，再核对短 ID 和四个词。确认码可带回电脑与同一张名片核对。</p>
+<label>拍摄或选择名片二维码<input id="photo" type="file" accept="image/*" capture="environment"></label>
+<form id="form"><label for="card">或粘贴 FFCARD 名片</label>
+<textarea id="card" rows="3" maxlength="2048"></textarea><button>计算核验信息</button></form>
+<p id="error" role="alert"></p>
+<section id="result" hidden>
+  <dl><dt>昵称</dt><dd id="name"></dd><dt>短 ID</dt><dd id="short"></dd><dt>核验词（第 1 版）</dt><dd id="words"></dd>
+  <dt>确认码</dt><dd id="code"></dd><dt>完整指纹</dt><dd id="fingerprint"></dd></dl>
+  <img id="qr" width="256" height="256" alt="供回传的完整名片二维码">
+</section>
+</main>
+<!-- INLINE_VERIFIER -->
+</html>

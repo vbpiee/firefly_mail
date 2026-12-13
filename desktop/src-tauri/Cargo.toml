@@ -1,0 +1,33 @@
+[package]
+name = "firefly-desktop"
+version = "0.1.2-rc.1"
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+firefly-mail = { path = "../.." }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rand = "0.8"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+base64 = "0.22"
+zeroize = "1"
+
+sha2 = "0.10"
+hex = "0.4"
+tempfile = "3"
+
+[features]
+gui-acceptance = []
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSOpenPanel", "NSSavePanel", "NSWindow", "NSPanel", "NSResponder"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSString", "NSURL"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell"] }

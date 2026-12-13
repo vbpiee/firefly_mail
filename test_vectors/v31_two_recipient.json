@@ -1,0 +1,72 @@
+{
+  "body": {
+    "attachments": [],
+    "body_markdown": "world",
+    "reply_to_id": null,
+    "subject": "hello",
+    "tags": [
+      "family"
+    ]
+  },
+  "header": {
+    "created_at": 1000,
+    "expires_at": 2000,
+    "hpke_envelopes": {
+      "1fb83cfa4a9873ef9b1500b6fd70335257dd53a16c03810b462541e3f1894f28": {
+        "ct": "ZqtUr5UP6Sg9Y1I82gY_2Gq3XM6-mcGAds709cb9TB4I5pjLVIofl9uS7Yox3yv8",
+        "enc": "99KUV3cRAXd4dnewXjpmNNETscnJOIchyvf7EmTCeWo"
+      },
+      "315885739f98c946e7e94e0469f26f9028ddfef5139013d9e9e538450f62d2d4": {
+        "ct": "QkffTHTj-fAa0c0artvrXufuEZ6x2p4_KlEud6oFi-ryCduz63R1hpLChOX8ERZq",
+        "enc": "-kUDIczEDf57xX8SJkqLQnNHwW9znsktF9IrtcY0k2Y"
+      }
+    },
+    "id_nonce": "8c50d643ae5228193aadcd900fbd1c30",
+    "mail_id": "c04d5bf07e93839b6ccf15a229d0921aa7324ade9f0995877d8199498d06e970",
+    "payload_hash": "99c45b64b2674d876fbdda674d5f3f95cb5fa371867ad4e9c3d359dc8a83c9dc",
+    "payload_size": 134,
+    "pow_nonce": "000000000000594d",
+    "priority": "NORMAL",
+    "recipient_fps": [
+      "1fb83cfa4a9873ef9b1500b6fd70335257dd53a16c03810b462541e3f1894f28",
+      "315885739f98c946e7e94e0469f26f9028ddfef5139013d9e9e538450f62d2d4"
+    ],
+    "recipient_type": "DIRECT",
+    "reply_to_id": null,
+    "sender_fp": "28b0470c63725c74da968ae7eb14ba21426a183a42997954aa9345f0647438ba",
+    "signature": "qyU6FEeW8Yc1TPkJOLRG-yPTDaf1vXSy4LrMiXVFQzZHtma51mb2hjXwbsEWT3dg3iBJucuS0KPzkwPIc-RFCw",
+    "subject_preview": "",
+    "tags": [],
+    "v": 31
+  },
+  "one": {
+    "ed25519_pk": "7UkoxijRwsbq6QM4kFmVYSlZJzpcY_k2NsFGFKyHN9E",
+    "nickname": "",
+    "pk_fp": "315885739f98c946e7e94e0469f26f9028ddfef5139013d9e9e538450f62d2d4",
+    "x25519_pk": "rAGyIJ6GNU-4UyN7XeD0-rE8f8v0M6YcAZNpYX_s8Qs"
+  },
+  "one_x25519_secret_hex": "0404040404040404040404040404040404040404040404040404040404040404",
+  "payload": "RkZNQUlMMDMBjcAh0o6qiJImtgM3YKke9A_am1xkqpXbBbWOP2XOs5zPJJo8YylfTEHZ5Dg3Fwmasr8kxLPifFVbGiRSPf1c0vnGr0U7KUkOQCokqsqK-n_Ow00Tbp-zbV3lX_uJeP9_z-ug-HJzPeU1zrnA_Hgih_XvPm8pMuzbb370vkY",
+  "receipt": {
+    "confirmed_at": 1500,
+    "expires_at": 2000,
+    "header_hash": "ba1b799e95373983d1d274ff3f76721af34fe5d0a36a8bea9a79ee9d6b9a0865",
+    "receiver_fp": "315885739f98c946e7e94e0469f26f9028ddfef5139013d9e9e538450f62d2d4",
+    "signature": "q74peb-_AOqcp4JJltFFhfUgGrZ9qFacbMMKelWChMkOQqJTQeAtaOc3fPPWTwzfT7bnprQaEWzG2fCDyJWjCw",
+    "target_mail_id": "c04d5bf07e93839b6ccf15a229d0921aa7324ade9f0995877d8199498d06e970",
+    "v": 31
+  },
+  "sender": {
+    "ed25519_pk": "iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w",
+    "nickname": "",
+    "pk_fp": "28b0470c63725c74da968ae7eb14ba21426a183a42997954aa9345f0647438ba",
+    "x25519_pk": "zo060cy2M-x7cMF4FKXHbs0CloUFDTRHRboFhw5YfVk"
+  },
+  "two": {
+    "ed25519_pk": "bnoc3Smwt4_ROvTFWY_v9O8qlxZuPKby5Pv8zYBQW_E",
+    "nickname": "",
+    "pk_fp": "1fb83cfa4a9873ef9b1500b6fd70335257dd53a16c03810b462541e3f1894f28",
+    "x25519_pk": "9bLW5g-Ud-MQwpgtqqbJE2wQihd3xZR-RI-jfWgXRVc"
+  },
+  "two_x25519_secret_hex": "0606060606060606060606060606060606060606060606060606060606060606"
+}
