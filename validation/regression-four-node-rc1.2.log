@@ -1,0 +1,175 @@
+================ 场景一：四节点正常互发与回收 ================
+[D00 06:30] SEND  S1-A2C             Node-A(萤火)   -> Node-C(骨干)         TTL=7d size=31.9 KiB id=88d0451006
+[D00 06:30] SEND  S1-A2D             Node-A(萤火)   -> Node-D(骨干)         TTL=7d size=31.9 KiB id=008215fccb
+[D00 06:30] SEND  S1-A2B             Node-A(萤火)   -> Node-B(萤火)         TTL=7d size=31.9 KiB id=0f80b0dd6d
+[D00 06:30] SEND  S1-MULTI-A         Node-A(萤火)   -> Node-B(萤火)+Node-C(骨干)+Node-D(骨干) TTL=7d size=34.3 KiB id=ef3d4b90eb
+[D00 06:30] SEND  S1-PUB-A           Node-A(萤火)   -> Public             TTL=3d size=33.1 KiB id=ccdf43caf9
+[D00 06:30] SEND  S1-B2D             Node-B(萤火)   -> Node-D(骨干)         TTL=7d size=31.9 KiB id=7a36b196e7
+[D00 06:30] SEND  S1-B2C             Node-B(萤火)   -> Node-C(骨干)         TTL=7d size=31.9 KiB id=6650cbe22d
+[D00 06:30] SEND  S1-B2A             Node-B(萤火)   -> Node-A(萤火)         TTL=7d size=31.9 KiB id=3798620f77
+[D00 06:30] SEND  S1-MULTI-B         Node-B(萤火)   -> Node-A(萤火)+Node-C(骨干)+Node-D(骨干) TTL=7d size=34.3 KiB id=c20449df51
+[D00 06:30] SEND  S1-C2A             Node-C(骨干)   -> Node-A(萤火)         TTL=7d size=31.9 KiB id=2c286243f0
+[D00 06:30] SEND  S1-C2D             Node-C(骨干)   -> Node-D(骨干)         TTL=7d size=31.9 KiB id=1bb3b795b7
+[D00 06:30] SEND  S1-EXPIRE-C        Node-C(骨干)   -> Ghost(离线)          TTL=3d size=34.9 KiB id=32f6520c6d
+[D00 06:30] SEND  S1-D2B             Node-D(骨干)   -> Node-B(萤火)         TTL=7d size=31.9 KiB id=360440f871
+[D00 06:30] SEND  S1-D2C             Node-D(骨干)   -> Node-C(骨干)         TTL=7d size=31.9 KiB id=56f1685cc2
+[D00 09:00] SYNC  U盘乙            @ Node-D(骨干)   (抵D交换) -> gen=3, 本端新接收 2 封
+[D00 10:00] SYNC  U盘甲            @ Node-C(骨干)   (抵C交换) -> gen=3, 本端新接收 2 封
+[D00 11:00] SYNC  U盘乙            @ Node-B(萤火)   (返B交换) -> gen=4, 本端新接收 1 封
+[D00 12:00] SYNC  U盘甲            @ Node-A(萤火)   (返A交换) -> gen=4, 本端新接收 1 封
+[D00 13:00] SEND  S1-EXPIRE-A        Node-A(萤火)   -> Ghost(离线)          TTL=3d size=34.9 KiB id=b37348ff84
+[D00 13:00] SEND  S1-EXPIRE-PART     Node-A(萤火)   -> Node-C(骨干)+Ghost(离线) TTL=3d size=36.6 KiB id=64e6515c58
+[D00 20:00] SYNC  U盘甲            @ Node-C(骨干)   (抵C交换) -> gen=6, 本端新接收 1 封
+[D01 00:00] SYNC  骨干盘丙           @ Node-C(骨干)   (骨干对发(C)) -> gen=4, 本端新接收 3 封
+[D01 00:00] SYNC  骨干盘丁           @ Node-D(骨干)   (骨干对发(D)) -> gen=4, 本端新接收 3 封
+[D01 11:00] SYNC  U盘乙            @ Node-B(萤火)   (返B交换) -> gen=13, 本端新接收 2 封
+[D01 12:00] SYNC  U盘甲            @ Node-A(萤火)   (返A交换) -> gen=10, 本端新接收 2 封
+
+=== [检查点 1 @ D03 00:05] 场景一送达、全员签收回收与宽限期内保护验证 ===
+✓ 全部正常阶段邮件 100% 送达并全员签收；全部节点与甲/乙/丙/丁盘已完成 EVIDENCE 负载回收；部分收件人已签收（S1-EXPIRE-PART）正确保留未误删。
+
+--- [检查点 1 @ D03 00:05] 系统状态快照 ---
+  Node-A(萤火)   | relay总=10 (待投=3 已完结=7) payload=107051B | 个人归档 INBOX=3 SENT=7
+  Node-B(萤火)   | relay总=8 (待投=1 已完结=7) payload=33864B | 个人归档 INBOX=3 SENT=4
+  Node-C(骨干)   | relay总=16 (待投=4 已完结=12) payload=142740B | 个人归档 INBOX=6 SENT=3
+  Node-D(骨干)   | relay总=16 (待投=4 已完结=12) payload=142740B | 个人归档 INBOX=5 SENT=2
+  U盘甲            | gen=19  CARRY=3 EVIDENCE=7 payloads=3 receipts=12 disk_payloads=107051B
+  U盘乙            | gen=28  CARRY=1 EVIDENCE=7 payloads=1 receipts=11 disk_payloads=33864B
+  骨干盘丙           | gen=8   CARRY=4 EVIDENCE=12 payloads=4 receipts=17 disk_payloads=142740B
+  骨干盘丁           | gen=8   CARRY=4 EVIDENCE=12 payloads=4 receipts=17 disk_payloads=142740B
+
+
+=== [检查点 2 @ D05 00:05] 3 天 TTL + 12h 宽限超期自动回收验证 ===
+✓ S1-EXPIRE-A / S1-EXPIRE-C / S1-EXPIRE-PART / S1-PUB-A 在 4 个节点中转池与甲/乙/丙/丁 4 块 U 盘均已 100% 清除，个人 INBOX/SENT 存档零损失。
+
+--- [检查点 2 @ D05 00:05] 系统状态快照 ---
+  Node-A(萤火)   | relay总=7 (待投=0 已完结=7) payload=0B | 个人归档 INBOX=3 SENT=7
+  Node-B(萤火)   | relay总=7 (待投=0 已完结=7) payload=0B | 个人归档 INBOX=3 SENT=4
+  Node-C(骨干)   | relay总=12 (待投=0 已完结=12) payload=0B | 个人归档 INBOX=6 SENT=3
+  Node-D(骨干)   | relay总=12 (待投=0 已完结=12) payload=0B | 个人归档 INBOX=5 SENT=2
+  U盘甲            | gen=31  CARRY=0 EVIDENCE=7 payloads=0 receipts=11 disk_payloads=0B
+  U盘乙            | gen=46  CARRY=0 EVIDENCE=7 payloads=0 receipts=11 disk_payloads=0B
+  骨干盘丙           | gen=12  CARRY=0 EVIDENCE=12 payloads=0 receipts=16 disk_payloads=0B
+  骨干盘丁           | gen=12  CARRY=0 EVIDENCE=12 payloads=0 receipts=16 disk_payloads=0B
+
+================ 场景二：U 盘甲/乙/丙损坏丢失与换新盘灾备 ================
+[D05 07:30] SEND  S2-F1-A2B          Node-A(萤火)   -> Node-B(萤火)         TTL=7d size=33.7 KiB id=393e019089
+[D05 07:30] SEND  S2-F1-A2C          Node-A(萤火)   -> Node-C(骨干)         TTL=7d size=33.7 KiB id=94d1ecfbed
+[D05 07:30] SEND  S2-F1-C2A          Node-C(骨干)   -> Node-A(萤火)         TTL=7d size=33.7 KiB id=ef198b4a8c
+[D05 09:00] FAULT U盘甲 在运输途中彻底丢失！
+[D05 12:30] SEND  S2-F2-B2A          Node-B(萤火)   -> Node-A(萤火)         TTL=7d size=33.7 KiB id=dcc816eaa7
+[D05 12:30] SEND  S2-F2-B2D          Node-B(萤火)   -> Node-D(骨干)         TTL=7d size=33.7 KiB id=306091dbf5
+[D05 12:30] SEND  S2-F2-D2B          Node-D(骨干)   -> Node-B(萤火)         TTL=7d size=33.7 KiB id=b828c903ad
+[D05 14:00] FAULT U盘乙 途中物理损坏 (COMMIT.json 损毁后安全只读回退到 gen=49)，现宣告报废丢弃
+[D05 17:30] NEW   启用替代介质 U盘甲2(新) (uuid=40716914ad..)
+[D05 18:30] NEW   启用替代介质 U盘乙2(新) (uuid=e3649bb62f..)
+[D05 20:00] SYNC  U盘甲2(新)        @ Node-C(骨干)   (新盘抵C) -> gen=3, 本端新接收 1 封
+[D05 21:00] SYNC  U盘乙2(新)        @ Node-D(骨干)   (新盘抵D) -> gen=3, 本端新接收 1 封
+[D05 22:00] SYNC  U盘甲2(新)        @ Node-A(萤火)   (新盘返A) -> gen=4, 本端新接收 1 封
+[D05 23:00] SYNC  U盘乙2(新)        @ Node-B(萤火)   (新盘返B) -> gen=4, 本端新接收 1 封
+[D05 23:30] SEND  S2-F3-C2D          Node-C(骨干)   -> Node-D(骨干)         TTL=7d size=33.7 KiB id=7d9c4822cc
+[D05 23:30] SEND  S2-F3-C2B          Node-C(骨干)   -> Node-B(萤火)         TTL=7d size=33.7 KiB id=2a90db5d07
+[D06 06:00] FAULT 骨干盘丙 在运输途中彻底丢失！
+[D06 13:00] SEND  S2-DEG-C2D         Node-C(骨干)   -> Node-D(骨干)         TTL=7d size=34.3 KiB id=e260b70bf4
+[D06 13:00] SEND  S2-DEG-A2B         Node-A(萤火)   -> Node-B(萤火)         TTL=7d size=34.3 KiB id=aa76b82837
+[D06 22:00] SYNC  U盘甲2(新)        @ Node-A(萤火)   (新盘返A) -> gen=10, 本端新接收 1 封
+[D06 23:00] NEW   启用替代介质 骨干盘丙2(新) (uuid=d1fd32eea5..)
+[D07 00:00] SYNC  骨干盘丁           @ Node-D(骨干)   (骨干对发(D)) -> gen=16, 本端新接收 1 封
+[D07 00:00] SYNC  骨干盘丙2(新)       @ Node-C(骨干)   (新骨干对发(C)) -> gen=2, 本端新接收 0 封
+[D07 11:00] SYNC  U盘乙2(新)        @ Node-B(萤火)   (新盘返B) -> gen=16, 本端新接收 2 封
+[D07 12:00] GUARD 新骨干盘丙2未在 Node-D(骨干) 授权前同步被正确拒绝: 骨干盘尚未授权
+[D07 12:00] AUTH  Node-D(骨干) 已授权新骨干盘丙2
+[D07 12:00] SYNC  骨干盘丙2(新)       @ Node-D(骨干)   (新骨干对发(D)) -> gen=3, 本端新接收 1 封
+[D07 17:00] SYNC  U盘乙2(新)        @ Node-B(萤火)   (新盘返B) -> gen=19, 本端新接收 1 封
+[D07 17:30] SEND  S2-POST-A2B        Node-A(萤火)   -> Node-B(萤火)         TTL=7d size=34.9 KiB id=c45601f062
+[D07 17:30] SEND  S2-POST-B2A        Node-B(萤火)   -> Node-A(萤火)         TTL=7d size=34.9 KiB id=2dc6accae6
+[D08 00:00] SYNC  骨干盘丙2(新)       @ Node-C(骨干)   (新骨干对发(C)) -> gen=4, 本端新接收 0 封
+[D08 12:00] SYNC  骨干盘丙2(新)       @ Node-D(骨干)   (新骨干对发(D)) -> gen=5, 本端新接收 0 封
+[D08 17:00] SYNC  U盘乙2(新)        @ Node-B(萤火)   (新盘返B) -> gen=28, 本端新接收 1 封
+[D08 22:00] SYNC  U盘甲2(新)        @ Node-A(萤火)   (新盘返A) -> gen=22, 本端新接收 1 封
+[D09 00:00] SYNC  骨干盘丙2(新)       @ Node-C(骨干)   (新骨干对发(C)) -> gen=6, 本端新接收 0 封
+[D09 12:00] SYNC  骨干盘丙2(新)       @ Node-D(骨干)   (新骨干对发(D)) -> gen=7, 本端新接收 0 封
+[D10 00:00] SYNC  骨干盘丙2(新)       @ Node-C(骨干)   (新骨干对发(C)) -> gen=8, 本端新接收 0 封
+[D10 12:00] SYNC  骨干盘丙2(新)       @ Node-D(骨干)   (新骨干对发(D)) -> gen=9, 本端新接收 0 封
+[D11 00:00] SYNC  骨干盘丙2(新)       @ Node-C(骨干)   (新骨干对发(C)) -> gen=10, 本端新接收 0 封
+
+=== [检查点 3 @ D11 00:05] 场景二丢盘换新后全量送达与回收验证 ===
+✓ 甲、乙、丙途中损坏丢失并更换 甲2、乙2、丙2 后，全部在途邮件 100% 自动补发送达、全员签收且全部活跃节点与 U 盘均完成负载回收！
+
+--- [检查点 3 @ D11 00:05] 系统状态快照 ---
+  Node-A(萤火)   | relay总=7 (待投=0 已完结=7) payload=0B | 个人归档 INBOX=6 SENT=11
+  Node-B(萤火)   | relay总=8 (待投=0 已完结=8) payload=0B | 个人归档 INBOX=8 SENT=7
+  Node-C(骨干)   | relay总=12 (待投=0 已完结=12) payload=0B | 个人归档 INBOX=7 SENT=7
+  Node-D(骨干)   | relay总=12 (待投=0 已完结=12) payload=0B | 个人归档 INBOX=8 SENT=3
+  U盘甲            | [已损坏/丢失退役]
+  U盘甲2(新)        | gen=34  CARRY=0 EVIDENCE=7 payloads=0 receipts=7 disk_payloads=0B
+  U盘乙            | [已损坏/丢失退役]
+  U盘乙2(新)        | gen=49  CARRY=0 EVIDENCE=8 payloads=0 receipts=8 disk_payloads=0B
+  骨干盘丙           | [已损坏/丢失退役]
+  骨干盘丙2(新)       | gen=10  CARRY=0 EVIDENCE=12 payloads=0 receipts=12 disk_payloads=0B
+  骨干盘丁           | gen=24  CARRY=0 EVIDENCE=12 payloads=0 receipts=12 disk_payloads=0B
+
+[D11 12:00] SYNC  骨干盘丙2(新)       @ Node-D(骨干)   (新骨干对发(D)) -> gen=11, 本端新接收 0 封
+[D12 00:00] SYNC  骨干盘丙2(新)       @ Node-C(骨干)   (新骨干对发(C)) -> gen=12, 本端新接收 0 封
+[D12 12:00] SYNC  骨干盘丙2(新)       @ Node-D(骨干)   (新骨干对发(D)) -> gen=13, 本端新接收 0 封
+[D13 00:00] SYNC  骨干盘丙2(新)       @ Node-C(骨干)   (新骨干对发(C)) -> gen=14, 本端新接收 0 封
+[D13 12:00] SYNC  骨干盘丙2(新)       @ Node-D(骨干)   (新骨干对发(D)) -> gen=15, 本端新接收 0 封
+[D14 00:00] SYNC  骨干盘丙2(新)       @ Node-C(骨干)   (新骨干对发(C)) -> gen=16, 本端新接收 0 封
+[D14 12:00] SYNC  骨干盘丙2(新)       @ Node-D(骨干)   (新骨干对发(D)) -> gen=17, 本端新接收 0 封
+[D15 00:00] SYNC  骨干盘丙2(新)       @ Node-C(骨干)   (新骨干对发(C)) -> gen=18, 本端新接收 0 封
+[D15 12:00] SYNC  骨干盘丙2(新)       @ Node-D(骨干)   (新骨干对发(D)) -> gen=19, 本端新接收 0 封
+[D16 00:00] SYNC  骨干盘丙2(新)       @ Node-C(骨干)   (新骨干对发(C)) -> gen=20, 本端新接收 0 封
+
+=== [检查点 4 @ D16 00:05] 全周期 7 天 TTL + 12h 超期归零回收验证 ===
+✓ 第 16 天所有节点中转池与甲2/乙2/丙2/丁全部 U 盘的过期 index/payload/receipts 已归零清理，且 A/B/C/D 个人收发信件归档 100% 完整保留！
+
+--- [检查点 4 @ D16 00:05] 系统状态快照 ---
+  Node-A(萤火)   | relay总=0 (待投=0 已完结=0) payload=0B | 个人归档 INBOX=6 SENT=11
+  Node-B(萤火)   | relay总=0 (待投=0 已完结=0) payload=0B | 个人归档 INBOX=8 SENT=7
+  Node-C(骨干)   | relay总=0 (待投=0 已完结=0) payload=0B | 个人归档 INBOX=7 SENT=7
+  Node-D(骨干)   | relay总=0 (待投=0 已完结=0) payload=0B | 个人归档 INBOX=8 SENT=3
+  U盘甲            | [已损坏/丢失退役]
+  U盘甲2(新)        | gen=64  CARRY=0 EVIDENCE=0 payloads=0 receipts=0 disk_payloads=0B
+  U盘乙            | [已损坏/丢失退役]
+  U盘乙2(新)        | gen=94  CARRY=0 EVIDENCE=0 payloads=0 receipts=0 disk_payloads=0B
+  骨干盘丙           | [已损坏/丢失退役]
+  骨干盘丙2(新)       | gen=20  CARRY=0 EVIDENCE=0 payloads=0 receipts=0 disk_payloads=0B
+  骨干盘丁           | gen=34  CARRY=0 EVIDENCE=0 payloads=0 receipts=0 disk_payloads=0B
+
+================ 邮件投递时延与全链路追踪明细表 ================
+邮件标识             阶段         发信时间       全部送达(h)    全回执(h)     全回收(h)       路径说明        
+S1-A2C           正常阶段       D00 06:30  3.50h      5.50h      5.50h        Node-C(骨干)@3.5h
+S1-A2D           正常阶段       D00 06:30  17.50h     39.50h     39.50h       Node-D(骨干)@17.5h
+S1-A2B           正常阶段       D00 06:30  28.50h     63.50h     63.50h       Node-B(萤火)@28.5h
+S1-MULTI-A       正常阶段       D00 06:30  28.50h     63.50h     63.50h       Node-B(萤火)@28.5h, Node-C(骨干)@3.5h, Node-D(骨干)@17.5h
+S1-PUB-A         正常阶段       D00 06:30  28.50h     仅部分        3d+12h清      Node-B(萤火)@28.5h, Node-C(骨干)@3.5h, Node-D(骨干)@17.5h
+S1-B2D           正常阶段       D00 06:30  2.50h      4.50h      4.50h        Node-D(骨干)@2.5h
+S1-B2C           正常阶段       D00 06:30  17.50h     34.50h     34.50h       Node-C(骨干)@17.5h
+S1-B2A           正常阶段       D00 06:30  29.50h     58.50h     58.50h       Node-A(萤火)@29.5h
+S1-MULTI-B       正常阶段       D00 06:30  29.50h     58.50h     58.50h       Node-A(萤火)@29.5h, Node-C(骨干)@17.5h, Node-D(骨干)@2.5h
+S1-C2A           正常阶段       D00 06:30  5.50h      13.50h     13.50h       Node-A(萤火)@5.5h
+S1-C2D           正常阶段       D00 06:30  17.50h     29.50h     29.50h       Node-D(骨干)@17.5h
+S1-EXPIRE-C      超期验证       D00 06:30  N/A(离线)    N/A        超期回收         发往离线 Ghost（3d+12h 自动清除）
+S1-D2B           正常阶段       D00 06:30  4.50h      8.50h      8.50h        Node-B(萤火)@4.5h
+S1-D2C           正常阶段       D00 06:30  17.50h     29.50h     29.50h       Node-C(骨干)@17.5h
+S1-EXPIRE-A      超期验证       D00 13:00  N/A(离线)    N/A        超期回收         发往离线 Ghost（3d+12h 自动清除）
+S1-EXPIRE-PART   超期验证       D00 13:00  7.00h      仅部分        超期清          Node-C(骨干)@7.0h
+S2-F1-A2B        丢盘灾备       D05 07:30  51.50h     86.50h     86.50h       Node-B(萤火)@51.5h
+S2-F1-A2C        丢盘灾备       D05 07:30  12.50h     14.50h     14.50h       Node-C(骨干)@12.5h
+S2-F1-C2A        丢盘灾备       D05 07:30  14.50h     26.50h     40.50h       Node-A(萤火)@14.5h
+S2-F2-B2A        丢盘灾备       D05 12:30  33.50h     70.50h     70.50h       Node-A(萤火)@33.5h
+S2-F2-B2D        丢盘灾备       D05 12:30  8.50h      10.50h     10.50h       Node-D(骨干)@8.5h
+S2-F2-D2B        丢盘灾备       D05 12:30  10.50h     20.50h     20.50h       Node-B(萤火)@10.5h
+S2-F3-C2D        丢盘灾备       D05 23:30  24.50h     36.50h     36.50h       Node-D(骨干)@24.5h
+S2-F3-C2B        丢盘灾备       D05 23:30  35.50h     60.50h     60.50h       Node-B(萤火)@35.5h
+S2-DEG-C2D       单骨干降级      D06 13:00  23.00h     35.00h     35.00h       Node-D(骨干)@23.0h
+S2-DEG-A2B       单骨干降级      D06 13:00  28.00h     57.00h     57.00h       Node-B(萤火)@28.0h
+S2-POST-A2B      恢复后基准      D07 17:30  23.50h     52.50h     52.50h       Node-B(萤火)@23.5h
+S2-POST-B2A      恢复后基准      D07 17:30  28.50h     65.50h     65.50h       Node-A(萤火)@28.5h
+
+================ 端到端跨双骨干（A<->B 3跳）延迟对比分析 ================
+  1. 正常双盘基准 (S1-A2B / S1-B2A): 平均送达 29.00h（范围 28.50h .. 29.50h）
+  2. 丢盘灾备期间 (S2-F1-A2B / S2-F2-B2A / S2-DEG-A2B): 平均送达 37.67h（范围 28.00h .. 51.50h）
+  3. 恢复新盘后基准 (S2-POST-A2B / S2-POST-B2A): 平均送达 26.00h（范围 23.50h .. 28.50h）
+
+ALL CHECKPOINTS PASSED: 4节点多跳投递、回执签收、负载回收、超期清理、丢盘换新灾备与单骨干降级全部验收通过。

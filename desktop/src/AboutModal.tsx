@@ -1,6 +1,6 @@
 import appIconUrl from './assets/app-icon.png';
 
-export const APP_VERSION = 'rc1.2';
+export const APP_VERSION = 'rc1.3';
 export const PROTOCOL_LABEL = 'ffusb/3.1 · v=31';
 
 export default function AboutModal({
@@ -39,7 +39,7 @@ export default function AboutModal({
             <span className="badge badge-verified">全离线零外网</span>
           </div>
           <p style={{ margin: 0, fontSize: '0.92rem' }}>
-            「萤火之光」用于在没有互联网、基站和中心服务器的环境下，依靠个人 U 盘与社区骨干盘的物理接力传递，实现家庭与邻里间端到端加密私信及社区公共广播。
+            假设在一个互联网与无线电通信完全消失的世界中，你我依靠U 盘接力传递交换信息、发布求助与动态。使相隔异地的家人、朋友也能彼此看见。让每一个志愿节点如同黑夜中的萤火虫，带来安全、可靠的微光连接。愿「萤火之光」伴你身边，希望永在！
           </p>
         </div>
 

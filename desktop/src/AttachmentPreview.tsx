@@ -7,6 +7,16 @@ export type Attachment = {
   data_b64: string;
 };
 
+export type PreviewableAttachment = {
+  key: string;
+  filename: string;
+  mime_type: string;
+  size_bytes: number;
+  data_b64?: string;
+  file?: File;
+  onRemove?: () => void;
+};
+
 type PreviewKind = 'image' | 'audio' | 'video' | 'text' | 'other';
 
 const ALLOWED_IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp']);
@@ -22,7 +32,7 @@ export function formatMiB(bytes: number): string {
 }
 
 function classifyMime(mimeType: string): PreviewKind {
-  const normalized = (mimeType || '').trim().toLowerCase();
+  const normalized = (mimeType || '').split(';')[0].trim().toLowerCase();
   if (ALLOWED_IMAGE_MIMES.has(normalized)) return 'image';
   if (ALLOWED_AUDIO_MIMES.has(normalized)) return 'audio';
   if (ALLOWED_VIDEO_MIMES.has(normalized)) return 'video';
@@ -43,17 +53,25 @@ function decodeBase64Bytes(b64Url: string): Uint8Array {
 }
 
 type PreparedAttachment = {
-  item: Attachment;
+  item: PreviewableAttachment;
   kind: PreviewKind;
   blobUrl: string;
-  textContent: string | null;
+  inlineText: string | null;
 };
 
-export default function AttachmentPreview({ attachments }: { attachments: Attachment[] }) {
-  const [activeVideoIdx, setActiveVideoIdx] = useState<number | null>(null);
+export function UnifiedAttachmentList({
+  items,
+  title,
+  compact = false,
+}: {
+  items: PreviewableAttachment[];
+  title?: string;
+  compact?: boolean;
+}) {
+  const [activeVideoKey, setActiveVideoKey] = useState<string | null>(null);
   const [videoFullscreen, setVideoFullscreen] = useState(false);
 
-  const [activeImageIdx, setActiveImageIdx] = useState<number | null>(null);
+  const [activeImageKey, setActiveImageKey] = useState<string | null>(null);
   const [imageFullscreen, setImageFullscreen] = useState(false);
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
@@ -61,38 +79,60 @@ export default function AttachmentPreview({ attachments }: { attachments: Attach
   const dragRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
   const [dragging, setDragging] = useState(false);
 
-  const [expandedText, setExpandedText] = useState<Record<number, boolean>>({});
+  const [expandedText, setExpandedText] = useState<Record<string, boolean>>({});
+  const [fileTexts, setFileTexts] = useState<Record<string, string>>({});
 
   const prepared = useMemo<PreparedAttachment[]>(() => {
-    return attachments.map(item => {
+    return items.map(item => {
       const kind = classifyMime(item.mime_type);
-      try {
-        const bytes = decodeBase64Bytes(item.data_b64);
-        const safeType = kind === 'other' ? 'application/octet-stream' : item.mime_type;
-        const blobUrl = URL.createObjectURL(new Blob([bytes as Uint8Array<ArrayBuffer>], { type: safeType }));
-        let textContent: string | null = null;
-        if (kind === 'text' && bytes.byteLength <= 256 * 1024) {
-          textContent = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
-        }
-        return { item, kind, blobUrl, textContent };
-      } catch {
-        const fallbackHref =
-          'data:application/octet-stream;base64,' +
-          item.data_b64.replace(/-/g, '+').replace(/_/g, '/');
-        return { item, kind: 'other', blobUrl: fallbackHref, textContent: null };
+      if (item.file) {
+        const blobUrl = URL.createObjectURL(item.file);
+        return { item, kind, blobUrl, inlineText: null };
       }
+      if (item.data_b64) {
+        try {
+          const bytes = decodeBase64Bytes(item.data_b64);
+          const safeType = kind === 'other' ? 'application/octet-stream' : item.mime_type;
+          const blobUrl = URL.createObjectURL(new Blob([bytes as Uint8Array<ArrayBuffer>], { type: safeType }));
+          let inlineText: string | null = null;
+          if (kind === 'text' && bytes.byteLength <= 256 * 1024) {
+            inlineText = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+          }
+          return { item, kind, blobUrl, inlineText };
+        } catch {
+          const fallbackHref =
+            'data:application/octet-stream;base64,' +
+            item.data_b64.replace(/-/g, '+').replace(/_/g, '/');
+          return { item, kind: 'other', blobUrl: fallbackHref, inlineText: null };
+        }
+      }
+      return { item, kind: 'other', blobUrl: '', inlineText: null };
     });
-  }, [attachments]);
+  }, [items]);
 
   useEffect(() => {
-    setActiveVideoIdx(null);
-    setVideoFullscreen(false);
-    setActiveImageIdx(null);
-    setImageFullscreen(false);
-    setZoom(1);
-    setPan({ x: 0, y: 0 });
-    setExpandedText({});
+    let cancelled = false;
+    const textFiles = prepared.filter(p => p.kind === 'text' && p.item.file && p.item.size_bytes <= 256 * 1024);
+    if (!textFiles.length) {
+      setFileTexts({});
+    } else {
+      Promise.all(
+        textFiles.map(async p => {
+          try {
+            return [p.item.key, await p.item.file!.text()] as const;
+          } catch {
+            return [p.item.key, ''] as const;
+          }
+        }),
+      ).then(pairs => {
+        if (cancelled) return;
+        const next: Record<string, string> = {};
+        for (const [k, v] of pairs) next[k] = v;
+        setFileTexts(next);
+      });
+    }
     return () => {
+      cancelled = true;
       for (const entry of prepared) {
         if (entry.blobUrl.startsWith('blob:')) {
           URL.revokeObjectURL(entry.blobUrl);
@@ -102,36 +142,48 @@ export default function AttachmentPreview({ attachments }: { attachments: Attach
   }, [prepared]);
 
   useEffect(() => {
+    const validKeys = new Set(items.map(i => i.key));
+    if (activeVideoKey && !validKeys.has(activeVideoKey)) {
+      setActiveVideoKey(null);
+      setVideoFullscreen(false);
+    }
+    if (activeImageKey && !validKeys.has(activeImageKey)) {
+      setActiveImageKey(null);
+      setImageFullscreen(false);
+    }
+  }, [items, activeVideoKey, activeImageKey]);
+
+  useEffect(() => {
     setZoom(1);
     setPan({ x: 0, y: 0 });
     setImageFullscreen(false);
     setNaturalScale(1);
-  }, [activeImageIdx]);
+  }, [activeImageKey]);
 
   useEffect(() => {
     setVideoFullscreen(false);
-  }, [activeVideoIdx]);
+  }, [activeVideoKey]);
 
   useEffect(() => {
-    if (activeVideoIdx === null && activeImageIdx === null) return;
+    if (!activeVideoKey && !activeImageKey) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         if (imageFullscreen) setImageFullscreen(false);
         else if (videoFullscreen) setVideoFullscreen(false);
         else {
-          setActiveVideoIdx(null);
-          setActiveImageIdx(null);
+          setActiveVideoKey(null);
+          setActiveImageKey(null);
         }
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [activeVideoIdx, activeImageIdx, imageFullscreen, videoFullscreen]);
+  }, [activeVideoKey, activeImageKey, imageFullscreen, videoFullscreen]);
 
-  if (!attachments.length) return null;
+  if (!items.length) return null;
 
-  const activeVideo = activeVideoIdx !== null ? prepared[activeVideoIdx] : null;
-  const activeImage = activeImageIdx !== null ? prepared[activeImageIdx] : null;
+  const activeVideo = activeVideoKey ? prepared.find(p => p.item.key === activeVideoKey) : null;
+  const activeImage = activeImageKey ? prepared.find(p => p.item.key === activeImageKey) : null;
 
   function adjustZoom(nextZoom: number) {
     const clamped = Math.min(4, Math.max(0.25, Math.round(nextZoom * 100) / 100));
@@ -140,24 +192,25 @@ export default function AttachmentPreview({ attachments }: { attachments: Attach
   }
 
   return (
-    <div className="attachments-section">
+    <div className={compact ? 'composer-attachments' : 'attachments-section'}>
       <strong className="muted" style={{ fontSize: '0.88rem' }}>
-        附件（{attachments.length}）
+        {title || `附件（${items.length}）`}
       </strong>
 
       <div className="attachment-preview-grid">
-        {prepared.map((entry, idx) => {
-          const { item, kind, blobUrl, textContent } = entry;
+        {prepared.map(entry => {
+          const { item, kind, blobUrl, inlineText } = entry;
           const sizeLabel = formatMiB(item.size_bytes);
+          const textContent = inlineText ?? fileTexts[item.key] ?? null;
 
           if (kind === 'image') {
             return (
-              <div key={`${item.filename}-${idx}`} className="attach-media-card attach-image-card">
+              <div key={item.key} className="attach-media-card attach-image-card">
                 <button
                   type="button"
                   className="attach-thumb-btn"
                   title="点击放大查看图片"
-                  onClick={() => setActiveImageIdx(idx)}
+                  onClick={() => setActiveImageKey(item.key)}
                 >
                   <img src={blobUrl} alt={item.filename} className="attach-thumb" />
                 </button>
@@ -167,12 +220,24 @@ export default function AttachmentPreview({ attachments }: { attachments: Attach
                     <small className="muted">{sizeLabel}</small>
                   </div>
                   <div className="attach-actions">
-                    <button type="button" className="soft-btn attach-action-btn" onClick={() => setActiveImageIdx(idx)}>
+                    <button type="button" className="soft-btn attach-action-btn" onClick={() => setActiveImageKey(item.key)}>
                       查看大图
                     </button>
-                    <a className="secondary attach-action-btn" download={item.filename} href={blobUrl}>
-                      保存
-                    </a>
+                    {!item.file && (
+                      <a className="secondary attach-action-btn" download={item.filename} href={blobUrl}>
+                        保存
+                      </a>
+                    )}
+                    {item.onRemove && (
+                      <button
+                        type="button"
+                        className="danger-link attach-action-btn"
+                        aria-label={`移除 ${item.filename}`}
+                        onClick={item.onRemove}
+                      >
+                        移除
+                      </button>
+                    )}
                   </div>
                 </div>
               </div>
@@ -181,15 +246,29 @@ export default function AttachmentPreview({ attachments }: { attachments: Attach
 
           if (kind === 'audio') {
             return (
-              <div key={`${item.filename}-${idx}`} className="attach-media-card attach-audio-card">
+              <div key={item.key} className="attach-media-card attach-audio-card">
                 <div className="attach-meta-row">
                   <div className="attach-name-wrap">
                     <strong className="ellipsis">🎵 {item.filename}</strong>
                     <small className="muted">{sizeLabel} · 音频预览</small>
                   </div>
-                  <a className="secondary attach-action-btn" download={item.filename} href={blobUrl}>
-                    保存
-                  </a>
+                  <div className="attach-actions">
+                    {!item.file && (
+                      <a className="secondary attach-action-btn" download={item.filename} href={blobUrl}>
+                        保存
+                      </a>
+                    )}
+                    {item.onRemove && (
+                      <button
+                        type="button"
+                        className="danger-link attach-action-btn"
+                        aria-label={`移除 ${item.filename}`}
+                        onClick={item.onRemove}
+                      >
+                        移除
+                      </button>
+                    )}
+                  </div>
                 </div>
                 <audio controls preload="metadata" src={blobUrl} className="attach-audio-player" />
               </div>
@@ -198,7 +277,7 @@ export default function AttachmentPreview({ attachments }: { attachments: Attach
 
           if (kind === 'video') {
             return (
-              <div key={`${item.filename}-${idx}`} className="attach-media-card attach-video-card">
+              <div key={item.key} className="attach-media-card attach-video-card">
                 <div className="attach-meta-row">
                   <div className="attach-name-wrap">
                     <strong className="ellipsis">🎬 {item.filename}</strong>
@@ -208,13 +287,25 @@ export default function AttachmentPreview({ attachments }: { attachments: Attach
                     <button
                       type="button"
                       className="primary attach-action-btn"
-                      onClick={() => setActiveVideoIdx(idx)}
+                      onClick={() => setActiveVideoKey(item.key)}
                     >
                       ▶ 播放视频
                     </button>
-                    <a className="secondary attach-action-btn" download={item.filename} href={blobUrl}>
-                      保存
-                    </a>
+                    {!item.file && (
+                      <a className="secondary attach-action-btn" download={item.filename} href={blobUrl}>
+                        保存
+                      </a>
+                    )}
+                    {item.onRemove && (
+                      <button
+                        type="button"
+                        className="danger-link attach-action-btn"
+                        aria-label={`移除 ${item.filename}`}
+                        onClick={item.onRemove}
+                      >
+                        移除
+                      </button>
+                    )}
                   </div>
                 </div>
               </div>
@@ -222,9 +313,9 @@ export default function AttachmentPreview({ attachments }: { attachments: Attach
           }
 
           if (kind === 'text' && textContent !== null) {
-            const isOpen = Boolean(expandedText[idx]);
+            const isOpen = Boolean(expandedText[item.key]);
             return (
-              <div key={`${item.filename}-${idx}`} className="attach-media-card attach-text-card">
+              <div key={item.key} className="attach-media-card attach-text-card">
                 <div className="attach-meta-row">
                   <div className="attach-name-wrap">
                     <strong className="ellipsis">📝 {item.filename}</strong>
@@ -234,13 +325,25 @@ export default function AttachmentPreview({ attachments }: { attachments: Attach
                     <button
                       type="button"
                       className="soft-btn attach-action-btn"
-                      onClick={() => setExpandedText(old => ({ ...old, [idx]: !old[idx] }))}
+                      onClick={() => setExpandedText(old => ({ ...old, [item.key]: !old[item.key] }))}
                     >
                       {isOpen ? '收起预览' : '预览文本'}
                     </button>
-                    <a className="secondary attach-action-btn" download={item.filename} href={blobUrl}>
-                      保存
-                    </a>
+                    {!item.file && (
+                      <a className="secondary attach-action-btn" download={item.filename} href={blobUrl}>
+                        保存
+                      </a>
+                    )}
+                    {item.onRemove && (
+                      <button
+                        type="button"
+                        className="danger-link attach-action-btn"
+                        aria-label={`移除 ${item.filename}`}
+                        onClick={item.onRemove}
+                      >
+                        移除
+                      </button>
+                    )}
                   </div>
                 </div>
                 {isOpen && <pre className="text-attach-preview">{textContent}</pre>}
@@ -249,18 +352,31 @@ export default function AttachmentPreview({ attachments }: { attachments: Attach
           }
 
           return (
-            <a
-              key={`${item.filename}-${idx}`}
-              className="attachment-card"
-              download={item.filename}
-              href={blobUrl}
-            >
-              <span>📄</span>
-              <span>
-                <strong style={{ display: 'block', fontSize: '0.92rem' }}>{item.filename}</strong>
-                <small className="muted">{sizeLabel} · 点击保存</small>
-              </span>
-            </a>
+            <div key={item.key} className="attach-media-card">
+              <div className="attach-meta-row">
+                <div className="attach-name-wrap">
+                  <strong className="ellipsis">📄 {item.filename}</strong>
+                  <small className="muted">{sizeLabel}</small>
+                </div>
+                <div className="attach-actions">
+                  {!item.file && blobUrl && (
+                    <a className="secondary attach-action-btn" download={item.filename} href={blobUrl}>
+                      保存
+                    </a>
+                  )}
+                  {item.onRemove && (
+                    <button
+                      type="button"
+                      className="danger-link attach-action-btn"
+                      aria-label={`移除 ${item.filename}`}
+                      onClick={item.onRemove}
+                    >
+                      移除
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
           );
         })}
       </div>
@@ -269,7 +385,7 @@ export default function AttachmentPreview({ attachments }: { attachments: Attach
         <div
           className="overlay"
           onClick={e => {
-            if (e.target === e.currentTarget) setActiveVideoIdx(null);
+            if (e.target === e.currentTarget) setActiveVideoKey(null);
           }}
         >
           <section
@@ -293,20 +409,30 @@ export default function AttachmentPreview({ attachments }: { attachments: Attach
                   type="button"
                   className="icon-close"
                   aria-label="关闭视频播放"
-                  onClick={() => setActiveVideoIdx(null)}
+                  onClick={() => setActiveVideoKey(null)}
                 >
                   ✕
                 </button>
               </div>
             </div>
             <div className="modal-media-body">
-              <video controls autoPlay playsInline src={activeVideo.blobUrl} className="modal-video-player" />
+              <video
+                key={activeVideo.blobUrl}
+                controls
+                autoPlay
+                playsInline
+                preload="auto"
+                src={activeVideo.blobUrl}
+                className="modal-video-player"
+              />
             </div>
             <div className="modal-actions">
-              <a className="soft-btn" download={activeVideo.item.filename} href={activeVideo.blobUrl}>
-                下载视频 ({formatMiB(activeVideo.item.size_bytes)})
-              </a>
-              <button type="button" className="primary" onClick={() => setActiveVideoIdx(null)}>
+              {!activeVideo.item.file && (
+                <a className="soft-btn" download={activeVideo.item.filename} href={activeVideo.blobUrl}>
+                  下载视频 ({formatMiB(activeVideo.item.size_bytes)})
+                </a>
+              )}
+              <button type="button" className="primary" onClick={() => setActiveVideoKey(null)}>
                 关闭
               </button>
             </div>
@@ -318,7 +444,7 @@ export default function AttachmentPreview({ attachments }: { attachments: Attach
         <div
           className="overlay"
           onClick={e => {
-            if (e.target === e.currentTarget) setActiveImageIdx(null);
+            if (e.target === e.currentTarget) setActiveImageKey(null);
           }}
         >
           <section
@@ -381,7 +507,7 @@ export default function AttachmentPreview({ attachments }: { attachments: Attach
                   type="button"
                   className="icon-close"
                   aria-label="关闭图片预览"
-                  onClick={() => setActiveImageIdx(null)}
+                  onClick={() => setActiveImageKey(null)}
                 >
                   ✕
                 </button>
@@ -436,10 +562,12 @@ export default function AttachmentPreview({ attachments }: { attachments: Attach
               <span className="muted" style={{ fontSize: '0.82rem', marginRight: 'auto' }}>
                 支持滚轮缩放，放大后可鼠标拖动查看细节
               </span>
-              <a className="soft-btn" download={activeImage.item.filename} href={activeImage.blobUrl}>
-                保存图片 ({formatMiB(activeImage.item.size_bytes)})
-              </a>
-              <button type="button" className="primary" onClick={() => setActiveImageIdx(null)}>
+              {!activeImage.item.file && (
+                <a className="soft-btn" download={activeImage.item.filename} href={activeImage.blobUrl}>
+                  保存图片 ({formatMiB(activeImage.item.size_bytes)})
+                </a>
+              )}
+              <button type="button" className="primary" onClick={() => setActiveImageKey(null)}>
                 关闭
               </button>
             </div>
@@ -448,4 +576,57 @@ export default function AttachmentPreview({ attachments }: { attachments: Attach
       )}
     </div>
   );
+}
+
+export default function AttachmentPreview({ attachments }: { attachments: Attachment[] }) {
+  const items = useMemo<PreviewableAttachment[]>(
+    () =>
+      attachments.map((att, idx) => ({
+        key: `mail-${idx}-${att.filename}-${att.size_bytes}`,
+        filename: att.filename,
+        mime_type: att.mime_type,
+        size_bytes: att.size_bytes,
+        data_b64: att.data_b64,
+      })),
+    [attachments],
+  );
+  return <UnifiedAttachmentList items={items} />;
+}
+
+export function ComposerAttachmentPreview({
+  savedFiles,
+  files,
+  inferMime,
+  onRemoveSaved,
+  onRemoveFile,
+}: {
+  savedFiles: Attachment[];
+  files: File[];
+  inferMime: (file: File) => string;
+  onRemoveSaved: (index: number) => void;
+  onRemoveFile: (index: number) => void;
+}) {
+  const items = useMemo<PreviewableAttachment[]>(
+    () => [
+      ...savedFiles.map((att, i) => ({
+        key: `saved-${i}-${att.filename}-${att.size_bytes}`,
+        filename: att.filename,
+        mime_type: att.mime_type,
+        size_bytes: att.size_bytes,
+        data_b64: att.data_b64,
+        onRemove: () => onRemoveSaved(i),
+      })),
+      ...files.map((file, i) => ({
+        key: `file-${i}-${file.name}-${file.size}-${file.lastModified}`,
+        filename: file.name,
+        mime_type: inferMime(file),
+        size_bytes: file.size,
+        file,
+        onRemove: () => onRemoveFile(i),
+      })),
+    ],
+    [savedFiles, files, inferMime, onRemoveSaved, onRemoveFile],
+  );
+  if (!items.length) return null;
+  return <UnifiedAttachmentList items={items} title={`已选附件预览（${items.length}）`} compact />;
 }

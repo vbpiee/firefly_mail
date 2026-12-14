@@ -16,6 +16,14 @@ use std::path::Path;
 use thiserror::Error;
 use zeroize::Zeroize;
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SyncSummary {
+    pub generation: u64,
+    pub received: usize,
+    pub sent: usize,
+    pub expired_pruned: usize,
+}
+
 #[derive(Debug, Error)]
 pub enum NodeError {
     #[error("database: {0}")]
@@ -1376,18 +1384,54 @@ impl Node {
     }
 
     pub fn sync_volume(&self, session: &Session, path: &Path, now: u64) -> anyhow::Result<(u64, usize)> {
+        let summary = self.sync_volume_detailed(session, path, now)?;
+        Ok((summary.generation, summary.received))
+    }
+
+    pub fn sync_volume_detailed(&self, session: &Session, path: &Path, now: u64) -> anyhow::Result<SyncSummary> {
+        self.sync_volume_with_progress(session, path, now, |_, _| {})
+    }
+
+    pub fn sync_volume_with_progress<F>(
+        &self,
+        session: &Session,
+        path: &Path,
+        now: u64,
+        mut on_progress: F,
+    ) -> anyhow::Result<SyncSummary>
+    where
+        F: FnMut(u8, &str),
+    {
         use crate::media;
+        on_progress(15, "校验 U 盘快照与访问权限…");
         let old = media::recover(path)?;
         anyhow::ensure!(!old.read_only, "介质处于只读恢复状态");
         self.remember_volume(&old)?;
         let core = self.node_role()? == "CORE_NODE";
         self.check_volume_access(session, &old.config)?;
+
+        let old_carry_ids: std::collections::BTreeSet<String> = old
+            .snapshot
+            .index
+            .iter()
+            .filter(|row| row["role"] == "CARRY")
+            .filter_map(|row| {
+                row.get("header")
+                    .and_then(|h| h.get("mail_id"))
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+            })
+            .collect();
+
+        on_progress(35, "扫描并导入 U 盘邮件与回执…");
         let admission = self.scan_import(path, &old, core, now)?;
+        on_progress(55, "解密本账号新邮件并生成回执…");
         let count = self.process_unlocked(session, now)?;
         let clock_trusted = self.clock_is_trusted(now)?;
         if clock_trusted {
             self.gc(now, true)?;
         }
+        on_progress(72, "合并待发邮件并清理已签收/过期负载…");
         let delta = self.export_set(&old.config.bound_mail_fps, old.config.usb_type == "CORE_NODE", now)?;
         let mut merged = media::merge(&old.snapshot, &delta)?;
         let identities: std::collections::BTreeMap<String, PublicIdentity> = merged.users.iter()
@@ -1451,6 +1495,20 @@ impl Node {
                     .is_none_or(|u| active_fps.contains(&u.pk_fp))
             });
         }
+        let sent_ids: std::collections::BTreeSet<&str> = merged
+            .index
+            .iter()
+            .filter(|row| row["role"] == "CARRY")
+            .filter_map(|row| {
+                row.get("header")
+                    .and_then(|h| h.get("mail_id"))
+                    .and_then(|v| v.as_str())
+            })
+            .filter(|id| !old_carry_ids.contains(*id))
+            .collect();
+        let sent = sent_ids.len();
+
+        on_progress(88, "原子写入新一代 U 盘快照…");
         let commit = media::publish_with_prune(
             path,
             Some(&old),
@@ -1479,8 +1537,14 @@ impl Node {
         } else {
             String::new()
         };
-        self.save_report(session, now, &format!("U盘 {} 第 {} 代，{admission}，接收 {} 封{prune_note}", old.config.usb_uuid, commit.generation, count))?;
-        Ok((commit.generation, count))
+        self.save_report(session, now, &format!("U盘 {} 第 {} 代，{admission}，发送 {} 封，接收 {} 封{prune_note}", old.config.usb_uuid, commit.generation, sent, count))?;
+        on_progress(100, "双向同步完成");
+        Ok(SyncSummary {
+            generation: commit.generation,
+            received: count,
+            sent,
+            expired_pruned,
+        })
     }
 }
 
@@ -1906,6 +1970,57 @@ mod rc1_regression_tests {
         node.set_display_preferences("dark", "xlarge")?;
         let prefs = node.ui_preferences()?;
         assert_eq!((prefs.theme.as_str(), prefs.font_size.as_str()), ("dark", "xlarge"));
+        Ok(())
+    }
+
+    #[test]
+    fn sync_volume_detailed_counts_sent_and_received() -> anyhow::Result<()> {
+        let sender_node = Node::memory()?;
+        let receiver_node = Node::memory()?;
+        let alice = sender_node.create_account("alice-id", "alice", "Firefly#2026")?;
+        let bob = receiver_node.create_account("bob-id", "bob", "Firefly#2026")?;
+        let a1 = sender_node.create_identity_with_seed(&alice, "Alice")?;
+        let b1 = receiver_node.create_identity_with_seed(&bob, "Bob")?;
+        sender_node.import_identity(&b1)?;
+
+        let mut sec_a1 = sender_node.identity_secret(&alice, &a1.pk_fp)?;
+        let sk_a1 = ed25519_dalek::SigningKey::from_bytes(&sec_a1[..32].try_into().unwrap());
+        sec_a1.zeroize();
+
+        let body = protocol::Body {
+            subject: "发送计数核对".into(),
+            body_markdown: "U 盘双向同步发送与接收计数".into(),
+            reply_to_id: None,
+            tags: vec![],
+            attachments: vec![],
+        };
+        let ts = 1_760_000_200;
+        let (hdr, payload) = protocol::create_mail(&a1, &sk_a1, &[b1.clone()], &body, ts, ts + 7 * 86400, "NORMAL")?;
+        sender_node.compose(&alice, &hdr, &payload, &body, ts)?;
+
+        let usb = tempfile::tempdir()?;
+        let cfg = UsbConfig::signed(
+            &ed25519_dalek::SigningKey::from_bytes(&[15; 32]),
+            "FIREFLY_NODE",
+            1,
+            vec![a1.pk_fp.clone(), b1.pk_fp.clone()],
+        )?;
+        media::publish(usb.path(), None, Some(&serde_jcs::to_vec(&cfg)?), &Snapshot::default(), true, || true)?;
+
+        let s1 = sender_node.sync_volume_detailed(&alice, usb.path(), ts + 5)?;
+        assert_eq!(s1.generation, 2);
+        assert_eq!(s1.sent, 1);
+        assert_eq!(s1.received, 0);
+
+        let s2 = sender_node.sync_volume_detailed(&alice, usb.path(), ts + 10)?;
+        assert_eq!(s2.generation, 3);
+        assert_eq!(s2.sent, 0);
+        assert_eq!(s2.received, 0);
+
+        let s3 = receiver_node.sync_volume_detailed(&bob, usb.path(), ts + 20)?;
+        assert_eq!(s3.generation, 4);
+        assert_eq!(s3.sent, 0);
+        assert_eq!(s3.received, 1);
         Ok(())
     }
 }

@@ -6,7 +6,7 @@ import appIconUrl from './assets/app-icon.png';
 import AdminPolicy from './AdminPolicy';
 import AdminAccounts from './AdminAccounts';
 import AboutModal, { APP_VERSION, PROTOCOL_LABEL } from './AboutModal';
-import AttachmentPreview, { Attachment, formatMiB } from './AttachmentPreview';
+import AttachmentPreview, { Attachment, ComposerAttachmentPreview, formatMiB } from './AttachmentPreview';
 import Preferences, { FontSizeMode, ThemeMode } from './Preferences';
 import VideoRecorderModal from './VideoRecorderModal';
 import Usb from './Usb';
@@ -337,6 +337,13 @@ function Login({
   );
 }
 
+function inferMime(file: File): string {
+  const ext = file.name.split('.').pop()?.toLowerCase() || '';
+  if (mime[ext]) return mime[ext];
+  const raw = (file.type || '').split(';')[0].trim().toLowerCase();
+  return raw;
+}
+
 async function attachment(file: File): Promise<Attachment> {
   const bytes = new Uint8Array(await file.arrayBuffer());
   let binary = '';
@@ -345,7 +352,7 @@ async function attachment(file: File): Promise<Attachment> {
   }
   return {
     filename: file.name,
-    mime_type: mime[file.name.split('.').pop()?.toLowerCase() || ''] || '',
+    mime_type: inferMime(file),
     size_bytes: file.size,
     data_b64: btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''),
   };
@@ -1515,6 +1522,14 @@ function Mailbox({
                 />
               </div>
 
+              <ComposerAttachmentPreview
+                savedFiles={savedFiles}
+                files={files}
+                inferMime={inferMime}
+                onRemoveSaved={i => setSavedFiles(old => old.filter((_, idx) => idx !== i))}
+                onRemoveFile={i => setFiles(old => old.filter((_, idx) => idx !== i))}
+              />
+
               <div className="composer-footer">
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                   <label className="file-btn">
@@ -1543,25 +1558,6 @@ function Mailbox({
                       🎥 录制视频
                     </button>
                   )}
-                  {savedFiles.map((a, i) => (
-                    <span key={`saved-${i}`} className="badge badge-muted">
-                      {a.filename} ({formatMiB(a.size_bytes)})
-                      <button
-                        type="button"
-                        onClick={() => setSavedFiles(old => old.filter((_, idx) => idx !== i))}
-                      >
-                        ×
-                      </button>
-                    </span>
-                  ))}
-                  {files.map((f, i) => (
-                    <span key={`new-${i}`} className="badge badge-muted">
-                      {f.name} ({formatMiB(f.size)})
-                      <button type="button" onClick={() => setFiles(old => old.filter((_, idx) => idx !== i))}>
-                        ×
-                      </button>
-                    </span>
-                  ))}
                 </div>
                 <div className="page-actions">
                   <button type="button" className="secondary" disabled={busy} onClick={() => run(saveDraft)}>

@@ -2024,6 +2024,222 @@ article.workspace-main {
   align-items: center;
 }
 
+/* rc1.3 Recorder Device & Mic Monitor, Composer Attachments, USB Progress, Contact Verification */
+.recorder-devices {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.recorder-devices label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 0.82rem;
+  color: var(--ff-muted);
+}
+
+.recorder-devices select {
+  width: 100%;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--ff-border-strong);
+  background: var(--ff-surface-input);
+  color: var(--ff-text);
+}
+
+.mic-status-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  margin-bottom: 10px;
+  font-size: 0.84rem;
+  border: 1px solid var(--ff-border);
+  background: var(--ff-surface-tint);
+}
+
+.mic-status-bar.mic-ok {
+  border-color: var(--ff-verified-border);
+  background: var(--ff-verified-bg);
+  color: var(--ff-verified-text);
+}
+
+.mic-status-bar.mic-warn {
+  border-color: var(--ff-amber-border);
+  background: var(--ff-amber-soft);
+  color: var(--ff-amber-text);
+}
+
+.mic-status-bar.mic-danger {
+  border-color: var(--ff-danger);
+  background: color-mix(in srgb, var(--ff-danger) 12%, transparent);
+  color: var(--ff-danger);
+}
+
+.mic-meter-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 150px;
+}
+
+.mic-meter-track {
+  flex: 1;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--ff-border);
+  overflow: hidden;
+}
+
+.mic-meter-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--ff-primary);
+  transition: width 0.09s linear;
+}
+
+.composer-attachments {
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--ff-border);
+  background: var(--ff-surface-tint);
+}
+
+.usb-progress-wrap {
+  margin-top: 14px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--ff-border);
+  background: var(--ff-surface-tint);
+}
+
+.usb-progress-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.88rem;
+  margin-bottom: 6px;
+}
+
+.usb-progress-track {
+  height: 8px;
+  border-radius: 999px;
+  background: var(--ff-border);
+  overflow: hidden;
+}
+
+.usb-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--ff-primary);
+  transition: width 0.2s ease;
+}
+
+.remarks-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.remarks-row .field-input {
+  flex: 1;
+  min-width: 200px;
+}
+
+.verify-methods-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.verify-method-card {
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--ff-border);
+  background: var(--ff-surface-tint);
+}
+
+.verify-method-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 8px;
+  font-size: 0.9rem;
+}
+
+.verify-method-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.verify-method-row .field-input {
+  flex: 1;
+  min-width: 210px;
+}
+
+.qr-match-banner {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  font-size: 0.86rem;
+  font-weight: 500;
+}
+
+.qr-match-banner.ok {
+  background: var(--ff-verified-bg);
+  color: var(--ff-verified-text);
+  border: 1px solid var(--ff-verified-border);
+}
+
+.qr-match-banner.err {
+  background: color-mix(in srgb, var(--ff-danger) 12%, transparent);
+  color: var(--ff-danger);
+  border: 1px solid var(--ff-danger);
+}
+
+.verify-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.verify-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--ff-border-strong);
+  background: var(--ff-surface);
+  color: var(--ff-text);
+  font-size: 0.86rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+
+.verify-pill:hover {
+  border-color: var(--ff-primary);
+}
+
+.verify-pill.unlocked {
+  background: var(--ff-verified-bg);
+  color: var(--ff-verified-text);
+  border-color: var(--ff-verified-border);
+}
+
 @media (max-width: 960px) {
   .columns {
     grid-template-columns: 185px 250px minmax(0, 1fr);

@@ -14,6 +14,13 @@ type Preset = {
   audioBps: number;
 };
 
+type DeviceChoice = {
+  deviceId: string;
+  label: string;
+};
+
+type MicStatus = 'checking' | 'active' | 'quiet' | 'muted' | 'missing';
+
 const PRESETS: Preset[] = [
   {
     id: 'long',
@@ -54,14 +61,44 @@ function pickSupportedMime(): { mimeType: string; ext: 'mp4' | 'webm'; canonical
     ['video/mp4;codecs=h264,aac', 'mp4', 'video/mp4'],
     ['video/mp4', 'mp4', 'video/mp4'],
     ['video/webm;codecs=vp8,opus', 'webm', 'video/webm'],
+    ['video/webm;codecs=vp9,opus', 'webm', 'video/webm'],
     ['video/webm', 'webm', 'video/webm'],
   ];
+  if (typeof MediaRecorder.isTypeSupported !== 'function') {
+    return { mimeType: 'video/webm', ext: 'webm', canonicalMime: 'video/webm' };
+  }
   for (const [mimeType, ext, canonicalMime] of candidates) {
     if (MediaRecorder.isTypeSupported(mimeType)) {
       return { mimeType, ext, canonicalMime };
     }
   }
   return null;
+}
+
+async function detectContainerFromBlob(blob: Blob, hintMime: string): Promise<{
+  playbackMime: string;
+  ext: 'mp4' | 'webm';
+  canonicalMime: 'video/mp4' | 'video/webm';
+}> {
+  const lower = hintMime.toLowerCase();
+  if (lower.includes('mp4')) {
+    return { playbackMime: hintMime || 'video/mp4', ext: 'mp4', canonicalMime: 'video/mp4' };
+  }
+  if (lower.includes('webm')) {
+    return { playbackMime: hintMime || 'video/webm', ext: 'webm', canonicalMime: 'video/webm' };
+  }
+  try {
+    const head = new Uint8Array(await blob.slice(0, 12).arrayBuffer());
+    if (head.length >= 8 && head[4] === 0x66 && head[5] === 0x74 && head[6] === 0x79 && head[7] === 0x70) {
+      return { playbackMime: 'video/mp4', ext: 'mp4', canonicalMime: 'video/mp4' };
+    }
+    if (head.length >= 4 && head[0] === 0x1a && head[1] === 0x45 && head[2] === 0xdf && head[3] === 0xa3) {
+      return { playbackMime: 'video/webm', ext: 'webm', canonicalMime: 'video/webm' };
+    }
+  } catch {
+    // Ignore sniffing failure and fall back to mp4.
+  }
+  return { playbackMime: 'video/mp4', ext: 'mp4', canonicalMime: 'video/mp4' };
 }
 
 function formatDuration(secs: number): string {
@@ -91,19 +128,51 @@ export default function VideoRecorderModal({
   const [recordedBlob, setRecordedBlob] = useState<Blob | null>(null);
   const [recordedExt, setRecordedExt] = useState<'mp4' | 'webm'>('mp4');
   const [recordedMime, setRecordedMime] = useState('video/mp4');
+  const [recordedHasAudio, setRecordedHasAudio] = useState(true);
+
+  const [cameras, setCameras] = useState<DeviceChoice[]>([]);
+  const [mics, setMics] = useState<DeviceChoice[]>([]);
+  const [selectedCamId, setSelectedCamId] = useState('');
+  const [selectedMicId, setSelectedMicId] = useState('');
+  const [micStatus, setMicStatus] = useState<MicStatus>('checking');
+  const [micLevel, setMicLevel] = useState(0);
+  const [hasAudioTrack, setHasAudioTrack] = useState(false);
 
   const liveVideoRef = useRef<HTMLVideoElement | null>(null);
+  const previewVideoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const recorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<Blob[]>([]);
   const timerRef = useRef<number | null>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const micTimerRef = useRef<number | null>(null);
+  const lastHeardAtRef = useRef<number>(0);
+  const initSeqRef = useRef<number>(0);
+  const selectedCamIdRef = useRef<string>('');
+  const selectedMicIdRef = useRef<string>('');
 
   const preset = PRESETS.find(p => p.id === presetId) || PRESETS[1];
   const safeMaxBytes = Math.max(0, maxRawBytes - 300 * 1024);
   const totalBps = preset.videoBps + preset.audioBps;
   const estMaxSecs = safeMaxBytes > 0 ? Math.floor((safeMaxBytes * 8) / totalBps) : 0;
 
+  function stopMicMonitor() {
+    if (micTimerRef.current !== null) {
+      window.clearInterval(micTimerRef.current);
+      micTimerRef.current = null;
+    }
+    if (audioCtxRef.current) {
+      audioCtxRef.current.close().catch(() => {});
+      audioCtxRef.current = null;
+    }
+    setMicLevel(0);
+  }
+
   function stopStream() {
+    stopMicMonitor();
+    if (liveVideoRef.current) {
+      liveVideoRef.current.srcObject = null;
+    }
     if (streamRef.current) {
       for (const track of streamRef.current.getTracks()) {
         track.stop();
@@ -123,33 +192,164 @@ export default function VideoRecorderModal({
     if (url.startsWith('blob:')) URL.revokeObjectURL(url);
   }
 
-  async function initCamera(targetPreset: Preset) {
+  async function refreshDevices() {
+    if (!navigator.mediaDevices?.enumerateDevices) return;
+    try {
+      const list = await navigator.mediaDevices.enumerateDevices();
+      const cams = list
+        .filter(d => d.kind === 'videoinput')
+        .map((d, i) => ({ deviceId: d.deviceId, label: d.label || `摄像头 ${i + 1}` }));
+      const audioInputs = list
+        .filter(d => d.kind === 'audioinput')
+        .map((d, i) => ({ deviceId: d.deviceId, label: d.label || `麦克风 ${i + 1}` }));
+      setCameras(cams);
+      setMics(audioInputs);
+    } catch {
+      // Ignore enumerate failure on restricted environments.
+    }
+  }
+
+  function startMicMonitor(stream: MediaStream) {
+    stopMicMonitor();
+    const audioTracks = stream.getAudioTracks();
+    if (!audioTracks.length) {
+      setHasAudioTrack(false);
+      setMicStatus('missing');
+      return;
+    }
+    setHasAudioTrack(true);
+    const track = audioTracks[0];
+    const checkTrackHealth = () => !track.muted && track.enabled && track.readyState === 'live';
+    if (!checkTrackHealth()) {
+      setMicStatus('muted');
+    } else {
+      setMicStatus('checking');
+    }
+    track.onmute = () => setMicStatus('muted');
+    track.onunmute = () => {
+      lastHeardAtRef.current = Date.now();
+      setMicStatus('checking');
+    };
+    track.onended = () => setMicStatus('missing');
+
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) {
+      setMicStatus(checkTrackHealth() ? 'active' : 'muted');
+      return;
+    }
+    try {
+      const ctx = new AudioCtx();
+      audioCtxRef.current = ctx;
+      const source = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 256;
+      source.connect(analyser);
+      const samples = new Uint8Array(analyser.fftSize);
+      const startedAt = Date.now();
+      lastHeardAtRef.current = 0;
+
+      micTimerRef.current = window.setInterval(() => {
+        if (!checkTrackHealth()) {
+          setMicLevel(0);
+          setMicStatus('muted');
+          return;
+        }
+        analyser.getByteTimeDomainData(samples);
+        let sumSq = 0;
+        for (let i = 0; i < samples.length; i++) {
+          const norm = (samples[i] - 128) / 128;
+          sumSq += norm * norm;
+        }
+        const rms = Math.sqrt(sumSq / samples.length);
+        const level = Math.min(100, Math.round(rms * 420));
+        setMicLevel(level);
+        const now = Date.now();
+        if (rms > 0.012) {
+          lastHeardAtRef.current = now;
+          setMicStatus('active');
+        } else if (lastHeardAtRef.current > 0 && now - lastHeardAtRef.current <= 3000) {
+          setMicStatus('active');
+        } else if (now - startedAt > 2500) {
+          setMicStatus('quiet');
+        } else {
+          setMicStatus('checking');
+        }
+      }, 100);
+    } catch {
+      setMicStatus(checkTrackHealth() ? 'active' : 'muted');
+    }
+  }
+
+  async function initCamera(targetPreset: Preset, camId: string, micId: string) {
+    const seq = ++initSeqRef.current;
     setError('');
+    setMicStatus('checking');
     stopStream();
     if (!navigator.mediaDevices?.getUserMedia) {
       setError('当前桌面环境不支持调用摄像头与麦克风');
       return;
     }
+
+    const baseVideo: MediaTrackConstraints = {
+      width: { ideal: targetPreset.width },
+      height: { ideal: targetPreset.height },
+      frameRate: { ideal: targetPreset.fps },
+    };
+
+    const videoWithId: MediaTrackConstraints = camId
+      ? { ...baseVideo, deviceId: { exact: camId } }
+      : baseVideo;
+    const audioWithId: boolean | MediaTrackConstraints = micId ? { deviceId: { exact: micId } } : true;
+
+    let stream: MediaStream | null = null;
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: {
-          width: { ideal: targetPreset.width },
-          height: { ideal: targetPreset.height },
-          frameRate: { ideal: targetPreset.fps },
-        },
-        audio: true,
-      });
-      streamRef.current = stream;
-      if (liveVideoRef.current) {
-        liveVideoRef.current.srcObject = stream;
+      stream = await navigator.mediaDevices.getUserMedia({ video: videoWithId, audio: audioWithId });
+    } catch {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ video: baseVideo, audio: true });
+      } catch {
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({ video: baseVideo, audio: false });
+        } catch (err) {
+          if (seq === initSeqRef.current) {
+            setError(`无法访问摄像头：${String(err)}`);
+            setMicStatus('missing');
+          }
+          return;
+        }
       }
-    } catch (e) {
-      setError(`无法访问摄像头或麦克风：${String(e)}`);
     }
+
+    if (seq !== initSeqRef.current) {
+      for (const t of stream.getTracks()) t.stop();
+      return;
+    }
+
+    streamRef.current = stream;
+    if (liveVideoRef.current) {
+      liveVideoRef.current.srcObject = stream;
+      liveVideoRef.current.play().catch(() => {});
+    }
+    const vSettings = stream.getVideoTracks()[0]?.getSettings?.();
+    const aSettings = stream.getAudioTracks()[0]?.getSettings?.();
+    if (!camId && vSettings?.deviceId) {
+      selectedCamIdRef.current = vSettings.deviceId;
+      setSelectedCamId(vSettings.deviceId);
+    }
+    if (!micId && aSettings?.deviceId) {
+      selectedMicIdRef.current = aSettings.deviceId;
+      setSelectedMicId(aSettings.deviceId);
+    }
+
+    startMicMonitor(stream);
+    await refreshDevices();
   }
 
   useEffect(() => {
     if (!open) {
+      initSeqRef.current += 1;
       clearTimer();
       recorderRef.current = null;
       stopStream();
@@ -164,16 +364,29 @@ export default function VideoRecorderModal({
       return;
     }
     if (status === 'idle') {
-      initCamera(preset);
+      initCamera(preset, selectedCamIdRef.current, selectedMicIdRef.current);
     }
+    const onDeviceChange = () => {
+      refreshDevices();
+    };
+    navigator.mediaDevices?.addEventListener?.('devicechange', onDeviceChange);
     return () => {
+      initSeqRef.current += 1;
+      navigator.mediaDevices?.removeEventListener?.('devicechange', onDeviceChange);
       clearTimer();
       stopStream();
     };
   }, [open, presetId]);
 
   useEffect(() => {
+    if (status === 'preview' && recordedUrl && previewVideoRef.current) {
+      previewVideoRef.current.load();
+    }
+  }, [status, recordedUrl]);
+
+  useEffect(() => {
     return () => {
+      initSeqRef.current += 1;
       clearTimer();
       stopStream();
     };
@@ -193,18 +406,19 @@ export default function VideoRecorderModal({
       return;
     }
     const picked = pickSupportedMime();
-    if (!picked) {
-      setError('当前系统运行环境不支持浏览器视频编码录制');
-      return;
-    }
     try {
+      audioCtxRef.current?.resume().catch(() => {});
       chunksRef.current = [];
       let totalSize = 0;
-      const recorder = new MediaRecorder(stream, {
-        mimeType: picked.mimeType,
+      const hasAudio = stream.getAudioTracks().some(t => t.readyState === 'live' && t.enabled);
+      setRecordedHasAudio(hasAudio);
+
+      const options: MediaRecorderOptions = {
         videoBitsPerSecond: preset.videoBps,
-        audioBitsPerSecond: preset.audioBps,
-      });
+        ...(hasAudio ? { audioBitsPerSecond: preset.audioBps } : {}),
+        ...(picked ? { mimeType: picked.mimeType } : {}),
+      };
+      const recorder = new MediaRecorder(stream, options);
       recorder.ondataavailable = ev => {
         if (ev.data && ev.data.size > 0) {
           chunksRef.current.push(ev.data);
@@ -215,15 +429,33 @@ export default function VideoRecorderModal({
           }
         }
       };
-      recorder.onstop = () => {
+      recorder.onstop = async () => {
         clearTimer();
         stopStream();
-        const blob = new Blob(chunksRef.current, { type: picked.canonicalMime });
-        const url = URL.createObjectURL(blob);
-        setRecordedBytes(blob.size);
-        setRecordedBlob(blob);
-        setRecordedExt(picked.ext);
-        setRecordedMime(picked.canonicalMime);
+        if (!chunksRef.current.length) {
+          setStatus('idle');
+          setError('未采集到有效视频数据，请重试');
+          initCamera(preset, selectedCamId, selectedMicId);
+          return;
+        }
+        const hintMime = recorder.mimeType || picked?.mimeType || '';
+        const rawBlob = new Blob(chunksRef.current, hintMime ? { type: hintMime } : undefined);
+        if (rawBlob.size === 0) {
+          setStatus('idle');
+          setError('录制结果为空，请检查摄像头状态后重试');
+          initCamera(preset, selectedCamId, selectedMicId);
+          return;
+        }
+        const detected = await detectContainerFromBlob(rawBlob, hintMime);
+        const playbackBlob =
+          rawBlob.type === detected.playbackMime
+            ? rawBlob
+            : new Blob(chunksRef.current, { type: detected.playbackMime });
+        const url = URL.createObjectURL(playbackBlob);
+        setRecordedBytes(playbackBlob.size);
+        setRecordedBlob(playbackBlob);
+        setRecordedExt(detected.ext);
+        setRecordedMime(detected.canonicalMime);
         setRecordedUrl(old => {
           clearPreviewUrl(old);
           return url;
@@ -261,7 +493,7 @@ export default function VideoRecorderModal({
     setElapsed(0);
     setRecordedBytes(0);
     setStatus('idle');
-    initCamera(preset);
+    initCamera(preset, selectedCamId, selectedMicId);
   }
 
   function attachRecorded() {
@@ -273,6 +505,40 @@ export default function VideoRecorderModal({
     onAttach(file);
     onClose();
   }
+
+  const micBanner = (() => {
+    if (micStatus === 'missing') {
+      return {
+        tone: 'danger',
+        text: '⚠️ 未检测到可用音频输入设备，本次视频将无声音',
+      };
+    }
+    if (micStatus === 'muted') {
+      return {
+        tone: 'danger',
+        text: '🔇 麦克风已静音或被系统禁用，将无法录到声音',
+      };
+    }
+    if (micStatus === 'active') {
+      return {
+        tone: 'ok',
+        text: '🎤 麦克风收音正常',
+      };
+    }
+    if (micStatus === 'quiet') {
+      return {
+        tone: status === 'recording' ? 'warn' : 'muted',
+        text:
+          status === 'recording'
+            ? '⚠️ 暂未检测到人声输入，请检查麦克风是否静音或选错设备'
+            : '🎤 麦克风已连接 · 请试说几句话测试收音',
+      };
+    }
+    return {
+      tone: 'muted',
+      text: '🎤 正在检测麦克风收音…',
+    };
+  })();
 
   return (
     <div
@@ -310,6 +576,57 @@ export default function VideoRecorderModal({
           ))}
         </div>
 
+        {status !== 'preview' && (
+          <div className="recorder-devices">
+            <label>
+              <span>摄像头设备</span>
+              <select
+                aria-label="选择摄像头"
+                disabled={status !== 'idle'}
+                value={selectedCamId}
+                onChange={e => {
+                  const nextCam = e.target.value;
+                  selectedCamIdRef.current = nextCam;
+                  setSelectedCamId(nextCam);
+                  if (status === 'idle') {
+                    initCamera(preset, nextCam, selectedMicIdRef.current);
+                  }
+                }}
+              >
+                {!cameras.length && <option value="">默认摄像头</option>}
+                {cameras.map(c => (
+                  <option key={c.deviceId || c.label} value={c.deviceId}>
+                    {c.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label>
+              <span>音频输入设备</span>
+              <select
+                aria-label="选择音频输入设备"
+                disabled={status !== 'idle'}
+                value={selectedMicId}
+                onChange={e => {
+                  const nextMic = e.target.value;
+                  selectedMicIdRef.current = nextMic;
+                  setSelectedMicId(nextMic);
+                  if (status === 'idle') {
+                    initCamera(preset, selectedCamIdRef.current, nextMic);
+                  }
+                }}
+              >
+                {!mics.length && <option value="">未检测到麦克风</option>}
+                {mics.map(m => (
+                  <option key={m.deviceId || m.label} value={m.deviceId}>
+                    {m.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+        )}
+
         <div className="recorder-stats">
           <span>
             当前可用视频额度：<b>{formatMiB(safeMaxBytes)}</b>（预计最长约 <b>{formatDuration(estMaxSecs)}</b>）
@@ -319,11 +636,53 @@ export default function VideoRecorderModal({
           </span>
         </div>
 
+        {status !== 'preview' && (
+          <div className={`mic-status-bar mic-${micBanner.tone}`} role="status">
+            <span>{micBanner.text}</span>
+            {hasAudioTrack && (
+              <div className="mic-meter-wrap" aria-label="麦克风收音电平">
+                <div className="mic-meter-track">
+                  <div className="mic-meter-fill" style={{ width: `${micLevel}%` }} />
+                </div>
+                <span className="muted" style={{ fontSize: '0.76rem', minWidth: 34, textAlign: 'right' }}>
+                  {micLevel}%
+                </span>
+              </div>
+            )}
+          </div>
+        )}
+
+        {status === 'preview' && (
+          <div className={`mic-status-bar mic-${recordedHasAudio ? 'ok' : 'warn'}`} role="status">
+            <span>
+              {recordedHasAudio
+                ? '🎬 录制完成（含音频轨），请点击下方播放器回看确认画面与声音'
+                : '⚠️ 本次录制未包含音轨，视频无声音'}
+            </span>
+          </div>
+        )}
+
         <div className="recorder-stage">
           {status === 'preview' && recordedUrl ? (
-            <video controls playsInline src={recordedUrl} className="recorder-preview" />
+            <video
+              key={`recorded-preview-${recordedUrl}`}
+              ref={previewVideoRef}
+              controls
+              playsInline
+              preload="auto"
+              src={recordedUrl}
+              className="recorder-preview"
+              onError={() => setError('当前浏览器暂不支持预览该编码格式，您仍可添加到附件或点击重录')}
+            />
           ) : (
-            <video ref={liveVideoRef} muted autoPlay playsInline className="recorder-preview" />
+            <video
+              key="live-camera"
+              ref={liveVideoRef}
+              muted
+              autoPlay
+              playsInline
+              className="recorder-preview"
+            />
           )}
           {status === 'recording' && (
             <div className="rec-indicator">● 正在录制 {formatDuration(elapsed)}</div>

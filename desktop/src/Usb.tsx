@@ -1,5 +1,6 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import { Identity, shortId } from './Identity';
 import { HelpButton, HelpTopic } from './HelpModal';
 
@@ -11,6 +12,11 @@ type Disk = {
   bound: string[];
   read_only: boolean;
   free_bytes?: number | null;
+};
+
+type SyncProgress = {
+  percent: number;
+  label: string;
 };
 
 function formatSpace(bytes: number | null | undefined): string {
@@ -41,6 +47,33 @@ export default function Usb({
   const [error, setError] = useState('');
   const [note, setNote] = useState('');
   const [remaining, setRemaining] = useState('');
+  const [progress, setProgress] = useState<SyncProgress | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | null = null;
+    try {
+      listen<SyncProgress>('usb-progress', event => {
+        if (active && event.payload) {
+          setProgress({
+            percent: Math.min(100, Math.max(0, Number(event.payload.percent) || 0)),
+            label: String(event.payload.label || '同步处理中…'),
+          });
+        }
+      })
+        .then(fn => {
+          if (active) unlisten = fn;
+          else fn();
+        })
+        .catch(() => {});
+    } catch {
+      // Ignore event subscription errors in restricted test hosts.
+    }
+    return () => {
+      active = false;
+      if (unlisten) unlisten();
+    };
+  }, []);
 
   async function run(action: () => Promise<void>) {
     setBusy(true);
@@ -49,6 +82,7 @@ export default function Usb({
     try {
       await action();
     } catch (e) {
+      setProgress(null);
       setError(String(e));
     } finally {
       setBusy(false);
@@ -67,6 +101,7 @@ export default function Usb({
     setDisk(null);
     setBlank(false);
     setRemaining('');
+    setProgress(null);
     setPath('');
     const [location, exists] = await invoke<[string, boolean]>('usb_location', { folder });
     setPath(location);
@@ -76,14 +111,23 @@ export default function Usb({
 
   async function init() {
     setBlank(false);
+    setProgress(null);
     await invoke('usb_init', { path, kind });
     await inspect(path);
     setNote('初始化完成。请选择允许通过此盘同步的身份。');
   }
 
   async function exchange(command: string) {
+    setProgress({
+      percent: 5,
+      label: command === 'usb_sync' ? '准备执行 U 盘双向同步…' : '准备读取 U 盘新邮件…',
+    });
     const result = await invoke<string>(command, { path, uuid: disk?.uuid });
     setRemaining(result === '请继续同步剩余批次' ? command : '');
+    setProgress({
+      percent: result === '请继续同步剩余批次' ? 45 : 100,
+      label: result === '请继续同步剩余批次' ? '本批已完成，请点击继续同步剩余批次' : '同步完成',
+    });
     setNote(result);
     await inspect(path);
     await onSync();
@@ -236,6 +280,7 @@ export default function Usb({
                       disabled={disk.read_only}
                       onClick={() =>
                         run(async () => {
+                          setProgress(null);
                           await invoke('usb_bind', { path, uuid: disk.uuid, members });
                           await inspect(path);
                           setNote('绑定名单已保存');
@@ -265,6 +310,7 @@ export default function Usb({
                 className="secondary"
                 onClick={() =>
                   run(async () => {
+                    setProgress(null);
                     const source = await invoke<string | null>('choose_folder');
                     if (source) setNote(await invoke('export_distribution', { source, path }));
                   })
@@ -277,9 +323,27 @@ export default function Usb({
         )}
       </fieldset>
 
+      {progress && (
+        <div
+          className="usb-progress-wrap"
+          role="progressbar"
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={progress.percent}
+        >
+          <div className="usb-progress-head">
+            <span>{progress.label}</span>
+            <b>{progress.percent}%</b>
+          </div>
+          <div className="usb-progress-track">
+            <div className="usb-progress-fill" style={{ width: `${progress.percent}%` }} />
+          </div>
+        </div>
+      )}
+
       {(busy || note) && (
         <pre role="status" className="status-log" style={{ marginTop: 14 }}>
-          {busy ? '处理中…' : note}
+          {busy ? progress?.label || '处理中…' : note}
         </pre>
       )}
       {error && (

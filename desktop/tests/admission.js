@@ -87,7 +87,7 @@ async function runAcceptance(fixture) {
   try {
     step='登录页项目简介与注册密码确认'; trace(step);
     await click('项目简介');
-    await until(()=>q('[role=dialog]')?.textContent.includes('rc1.2'),'登录页项目简介弹窗');
+    await until(()=>q('[role=dialog]')?.textContent.includes('rc1.3') && q('[role=dialog]')?.textContent.includes('愿「萤火之光」伴你身边，希望永在！'),'登录页项目简介弹窗');
     await click('关闭');
     await click('创建账号');
     await fill('.login input[list]','验收账号');
@@ -150,8 +150,8 @@ async function runAcceptance(fixture) {
     await click('授权骨干盘');
     await until(()=>q('article pre')?.textContent.includes('已授权骨干盘'),'骨干盘登记');
     await click('双向同步');
-    await until(()=>q('article pre')?.textContent.includes('第 2 代'),'已授权骨干盘写回');
-    observed.push('骨干盘 · 登记前接收被拒；登记后双向同步发布第 2 代');
+    await until(()=>q('article pre')?.textContent.includes('第 2 代') && q('article pre')?.textContent.includes('发送 ') && q('article pre')?.textContent.includes('接收 '),'已授权骨干盘写回');
+    observed.push('骨干盘 · 登记前接收被拒；登记后双向同步发布第 2 代并显示发送/接收计数');
     step='非法黑名单指纹';
     await policy({banned:'1234'},'核对');
     observed.push('短指纹保存被拒绝');
@@ -366,14 +366,79 @@ async function runAcceptance(fixture) {
     await click('回复发件人');
     const draftReplyText = await until(()=>q('.message-editor')?.value,'进入回复编辑页');
     if(!draftReplyText.includes('原始邮件') || !draftReplyText.includes('正文第一行')) throw Error('回复未带出原邮件历史：'+draftReplyText);
+    // Test ComposerAttachmentPreview for image & video files before sending
+    const compFileInput = await until(()=>q('.composer-footer input[type=file]'),'写信页附件选择框');
+    const compDt = new DataTransfer();
+    compDt.items.add(new File([pngBytes], 'comp-photo.png', { type: 'image/png' }));
+    compDt.items.add(new File([mp4Bytes], 'comp-clip.mp4', { type: 'video/mp4' }));
+    compFileInput.files = compDt.files;
+    compFileInput.dispatchEvent(new Event('change', { bubbles: true }));
+    await until(()=>q('.composer-attachments img')?.getAttribute('src')?.startsWith('blob:') && q('.composer-attachments')?.textContent.includes('comp-clip.mp4'),'写信页直接渲染图片与视频附件预览');
+    await click('查看大图');
+    await until(()=>q('[role=dialog] img'),'写信页打开图片预览弹窗');
+    await click('关闭');
+    await click('▶ 播放视频');
+    await until(()=>q('[role=dialog] video')?.getAttribute('src')?.startsWith('blob:'),'写信页打开视频播放弹窗');
+    await click('关闭');
+    q('button[aria-label="移除 comp-clip.mp4"]').click();
+    q('button[aria-label="移除 comp-photo.png"]').click();
+    await until(()=>!q('.composer-attachments'),'写信页移除已选附件');
+
     await click('联系人与核验');
-    const wordCheck = await until(()=>q('article input[type=checkbox]'),'核对勾选框');
-    wordCheck.click();
+    const idCardEl = await until(()=>q('.identity'),'联系人离线名片码区');
+    const remarksEl = await until(()=>q('[data-section="contact-remarks"]'),'联系人个人备注区');
+    const verifyEl = await until(()=>q('[data-section="contact-verify"]'),'联系人线下核验区');
+    if(!(idCardEl.compareDocumentPosition(remarksEl) & Node.DOCUMENT_POSITION_FOLLOWING) || !(remarksEl.compareDocumentPosition(verifyEl) & Node.DOCUMENT_POSITION_FOLLOWING)) {
+      throw Error('联系人右栏布局顺序不正确：应为 离线名片码 -> 个人备注 -> 线下核验');
+    }
+    if(!button('确认已当面核验')?.disabled || !button('确认码核验')?.disabled || !button('确认二维码核验')?.disabled) {
+      throw Error('核验确认按钮初始未处于禁用防误点状态');
+    }
+    const pills = [...document.querySelectorAll('[data-verify-method="in-person"] .verify-pill')];
+    if(pills.length !== 5) throw Error('当面核验防误点解锁项数量应为 5（短码 + 4 词），实际：' + pills.length);
+    for(let idx = 0; idx < 4; idx++) pills[idx].click();
+    await sleep(50);
+    if(!button('确认已当面核验')?.disabled) throw Error('仅解锁 4/5 项时不应允许提交当面核验');
+    pills[4].click();
+    await until(()=>!button('确认已当面核验')?.disabled,'全部 5 项解锁后启用确认已当面核验');
     await click('确认已当面核验');
-    await until(()=>q('article').innerText.includes('已当面核验 · 核验历史') && !q('article input[type=checkbox]'),'已核验隐藏输入框并展示核验历史');
+    await until(()=>q('[data-section="contact-verify"]')?.innerText.includes('已当面核验 · 核验历史') && !q('[data-verify-method="in-person"]'),'已核验隐藏输入框并展示核验历史');
+
+    // Unverify then verify Way 2 (12-char code with dedicated confirm button)
     await click('取消核验');
     await click('确认取消核验');
-    await until(()=>q('article input[type=checkbox]') && q('article').innerText.includes('取消核验'),'取消核验后恢复输入框并记录历史');
+    await until(()=>q('[data-verify-method="code"]'),'取消核验后恢复独立核验区');
+    await fill('[aria-label="手机核验确认码"]', 'VRF-0000-0000-0000');
+    await click('确认码核验');
+    await until(()=>q('.error')?.textContent.includes('核验确认码不匹配'),'错误确认码被拒');
+    const [activeContact] = await invoke('contact_list');
+    const vBytes = new Uint8Array([...new TextEncoder().encode('FF_VERIFY31\0'), ...activeContact[0].pk_fp.match(/../g).map(h=>parseInt(h,16))]);
+    const vDigest = new Uint8Array(await crypto.subtle.digest('SHA-256', vBytes));
+    const vBits = Array.from(vDigest, b => b.toString(2).padStart(8, '0')).join('').slice(0, 60);
+    const vCode = 'VRF-' + vBits.match(/.{5}/g).map(b => '0123456789ABCDEFGHJKMNPQRSTVWXYZ'[parseInt(b, 2)]).join('').match(/.{4}/g).join('-');
+    await fill('[aria-label="手机核验确认码"]', vCode);
+    await click('确认码核验');
+    await until(()=>q('[data-section="contact-verify"]')?.innerText.includes('已当面核验 · 核验历史'),'12 位确认码独立确认升级核验');
+
+    // Unverify then verify Way 1 (QR photo staged check + dedicated confirm button)
+    await click('取消核验');
+    await click('确认取消核验');
+    const verifyQrSrc = await until(()=>q('.identity img')?.getAttribute('src'),'读取联系人名片二维码');
+    const verifyQrBin = atob(verifyQrSrc.split(',')[1]);
+    const verifyQrFile = new File([Uint8Array.from(verifyQrBin, c => c.charCodeAt(0))], 'verify-card.png', { type: 'image/png' });
+    const verifyQrInput = await until(()=>q('[data-verify-method="qr"] input[type=file]'),'二维码核验上传框');
+    const vDt = new DataTransfer();
+    vDt.items.add(verifyQrFile);
+    verifyQrInput.files = vDt.files;
+    verifyQrInput.dispatchEvent(new Event('change', { bubbles: true }));
+    await until(()=>q('.qr-match-banner.ok') && !button('确认二维码核验')?.disabled,'上传匹配二维码仅先展示比对结果并不自动提交');
+    if(!q('[data-verify-method="qr"]')) throw Error('上传二维码未点击确认前不应完成核验');
+    await click('确认二维码核验');
+    await until(()=>q('[data-section="contact-verify"]')?.innerText.includes('已当面核验 · 核验历史'),'点击确认二维码核验完成升级');
+
+    await click('取消核验');
+    await click('确认取消核验');
+    await until(()=>q('[data-verify-method="in-person"]') && q('[data-section="contact-verify"]')?.innerText.includes('取消核验'),'取消核验后恢复输入框并记录完整核验历史');
     await click('显示与安全设置');
     await click('🌙 夜晚模式');
     await click('超大');
@@ -388,9 +453,9 @@ async function runAcceptance(fixture) {
     await fill('article select','15');
 
     // Verify sidebar version modal and same-account dual-identity reply + header identity filter
-    if(!q('.version-btn')?.textContent.includes('rc1.2')) throw Error('左下角版本号未显示 rc1.2');
+    if(!q('.version-btn')?.textContent.includes('rc1.3')) throw Error('左下角版本号未显示 rc1.3');
     await click('项目简介');
-    await until(()=>q('[role=dialog]')?.textContent.includes('ffusb/3.1'),'左下角版本号弹窗展示项目简介');
+    await until(()=>q('[role=dialog]')?.textContent.includes('ffusb/3.1') && q('[role=dialog]')?.textContent.includes('愿「萤火之光」伴你身边，希望永在！'),'左下角版本号弹窗展示项目简介');
     await click('关闭');
     await click('新建身份');
     await fill('[role=dialog] input','同账号分身二');
@@ -469,7 +534,7 @@ async function runAcceptance(fixture) {
     await click('U盘管理与同步');
     await pick('blank');
     await click('双向同步');
-    await until(()=>q('article pre')?.innerText.includes('第'),'个人盘双向同步完成');
+    await until(()=>/已提交第 \d+ 代，发送 [1-9]\d* 封，接收 0 封/.test(q('article pre')?.innerText || ''),'个人盘双向同步展示非零发送与接收封数');
     await click('待发队列');
     await until(()=>![...document.querySelectorAll('.list button')].some(b=>b.textContent.includes('个人盘待发测试')),'个人盘同步后移出待发队列');
     observed.push('个人盘同步发信后正确清出待发队列');

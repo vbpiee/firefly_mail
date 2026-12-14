@@ -3,17 +3,24 @@
 use firefly_mail::node::{validate_new_password, AdmissionPolicy, Node, NodeError, Session};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 mod usb;
 mod mailbox;
 
 struct AppState {
-    node: Mutex<Node>,
-    session: Mutex<Option<Session>>,
+    node: Arc<Mutex<Node>>,
+    session: Arc<Mutex<Option<Session>>>,
     data_dir: PathBuf,
     login_cooldowns: Mutex<HashMap<String, Instant>>,
+}
+
+fn emit_usb_progress(window: &tauri::WebviewWindow, percent: u8, label: &str) {
+    let _ = window.emit(
+        "usb-progress",
+        serde_json::json!({ "percent": percent, "label": label }),
+    );
 }
 
 fn unix_now() -> Result<u64, String> {
@@ -223,26 +230,63 @@ fn usb_inspect(path: String, state: tauri::State<AppState>) -> Result<serde_json
     Ok(serde_json::json!({"owner":owner,"type":found.config.usb_type,"uuid":found.config.usb_uuid,"bound":found.config.bound_mail_fps,"generation":found.commit.generation,"read_only":found.read_only,"free_bytes":free_bytes}))
 }
 #[tauri::command]
-fn usb_receive(path: String, uuid: Option<String>, state: tauri::State<AppState>) -> Result<String,String> {
-    let session=state.session.lock().map_err(|e|e.to_string())?;
-    let session=session.as_ref().ok_or("账号已锁定")?;
-    let node=state.node.lock().map_err(|e|e.to_string())?;
-    let path=std::path::Path::new(&path);
-    let found=firefly_mail::media::recover(path).map_err(|e|e.to_string())?;
-    let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e|e.to_string())?.as_secs();
-    node.check_volume_access(session, &found.config).map_err(|e|e.to_string())?;
-    if uuid.as_ref().is_some_and(|id| id!=&found.config.usb_uuid) {return Err("U 盘已更换，请重新选择".into())}
-    node.remember_volume(&found).map_err(|e|e.to_string())?;
-    if !node.scan_next_batch(path,&found.commit).map_err(|e|e.to_string())? { return Ok("请继续同步剩余批次".into()) }
-    let core = node.node_role().map_err(|e|e.to_string())? == "CORE_NODE";
-    let report = node.scan_import(path,&found,core,now).map_err(|e|e.to_string())?;
-    let count=node.process_unlocked(session,now).map_err(|e|e.to_string())?;
-    if node.clock_is_trusted(now).unwrap_or(false) {
-        let _ = node.gc(now, true);
-    }
-    let note=format!("从 {} 的第 {} 代接收，{report}，本账号新收 {} 封",found.config.usb_uuid,found.commit.generation,count);
-    node.save_report(session,now,&note).map_err(|e|e.to_string())?;
-    Ok(note)
+async fn usb_receive(
+    path: String,
+    uuid: Option<String>,
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, AppState>,
+) -> Result<String, String> {
+    let node_arc = Arc::clone(&state.node);
+    let session_arc = Arc::clone(&state.session);
+    tauri::async_runtime::spawn_blocking(move || {
+        emit_usb_progress(&window, 10, "校验 U 盘快照与访问权限…");
+        let session = session_arc.lock().map_err(|e| e.to_string())?;
+        let session = session.as_ref().ok_or("账号已锁定")?;
+        let node = node_arc.lock().map_err(|e| e.to_string())?;
+        let path = std::path::Path::new(&path);
+        let found = firefly_mail::media::recover(path).map_err(|e| e.to_string())?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| e.to_string())?
+            .as_secs();
+        node.check_volume_access(session, &found.config)
+            .map_err(|e| e.to_string())?;
+        if uuid.as_ref().is_some_and(|id| id != &found.config.usb_uuid) {
+            return Err("U 盘已更换，请重新选择".into());
+        }
+        node.remember_volume(&found).map_err(|e| e.to_string())?;
+        emit_usb_progress(&window, 30, "扫描并验证 U 盘索引批次…");
+        if !node
+            .scan_next_batch(path, &found.commit)
+            .map_err(|e| e.to_string())?
+        {
+            emit_usb_progress(&window, 45, "单批索引较大，等待继续同步剩余批次…");
+            return Ok("请继续同步剩余批次".into());
+        }
+        emit_usb_progress(&window, 55, "执行准入检查并写入节点中转池…");
+        let core = node.node_role().map_err(|e| e.to_string())? == "CORE_NODE";
+        let report = node
+            .scan_import(path, &found, core, now)
+            .map_err(|e| e.to_string())?;
+        emit_usb_progress(&window, 78, "解密本账号新邮件并生成回执…");
+        let count = node
+            .process_unlocked(session, now)
+            .map_err(|e| e.to_string())?;
+        emit_usb_progress(&window, 92, "清理过期投递并保存同步报告…");
+        if node.clock_is_trusted(now).unwrap_or(false) {
+            let _ = node.gc(now, true);
+        }
+        let note = format!(
+            "从 {} 的第 {} 代接收，{report}，本账号新收 {} 封",
+            found.config.usb_uuid, found.commit.generation, count
+        );
+        node.save_report(session, now, &note)
+            .map_err(|e| e.to_string())?;
+        emit_usb_progress(&window, 100, "接收完成");
+        Ok(note)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 #[tauri::command]
 fn reports(state: tauri::State<AppState>) -> Result<Vec<(u64,String)>,String> {
@@ -258,17 +302,51 @@ fn admin_status(state: tauri::State<AppState>) -> Result<bool,String> {
 }
 
 #[tauri::command]
-fn usb_sync(path:String,uuid:Option<String>,state:tauri::State<AppState>)->Result<String,String> {
-    let session=state.session.lock().map_err(|e|e.to_string())?;
-    let node=state.node.lock().map_err(|e|e.to_string())?;
-    let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e|e.to_string())?.as_secs();
-    let found=firefly_mail::media::recover(std::path::Path::new(&path)).map_err(|e|e.to_string())?;
-    node.check_volume_access(session.as_ref().ok_or("账号已锁定")?,&found.config).map_err(|e|e.to_string())?;
-    if uuid.as_ref().is_some_and(|id| id!=&found.config.usb_uuid) {return Err("U 盘已更换，请重新选择".into())}
-    node.remember_volume(&found).map_err(|e|e.to_string())?;
-    if !node.scan_next_batch(std::path::Path::new(&path),&found.commit).map_err(|e|e.to_string())? { return Ok("请继续同步剩余批次".into()) }
-    let (generation,count)=node.sync_volume(session.as_ref().ok_or("账号已锁定")?,std::path::Path::new(&path),now).map_err(|e|e.to_string())?;
-    Ok(format!("已提交第 {generation} 代，接收 {count} 封"))
+async fn usb_sync(
+    path: String,
+    uuid: Option<String>,
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, AppState>,
+) -> Result<String, String> {
+    let node_arc = Arc::clone(&state.node);
+    let session_arc = Arc::clone(&state.session);
+    tauri::async_runtime::spawn_blocking(move || {
+        emit_usb_progress(&window, 8, "校验 U 盘快照与访问权限…");
+        let session_guard = session_arc.lock().map_err(|e| e.to_string())?;
+        let session = session_guard.as_ref().ok_or("账号已锁定")?;
+        let node = node_arc.lock().map_err(|e| e.to_string())?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| e.to_string())?
+            .as_secs();
+        let path_ref = std::path::Path::new(&path);
+        let found = firefly_mail::media::recover(path_ref).map_err(|e| e.to_string())?;
+        node.check_volume_access(session, &found.config)
+            .map_err(|e| e.to_string())?;
+        if uuid.as_ref().is_some_and(|id| id != &found.config.usb_uuid) {
+            return Err("U 盘已更换，请重新选择".into());
+        }
+        node.remember_volume(&found).map_err(|e| e.to_string())?;
+        emit_usb_progress(&window, 20, "扫描 U 盘待导入索引…");
+        if !node
+            .scan_next_batch(path_ref, &found.commit)
+            .map_err(|e| e.to_string())?
+        {
+            emit_usb_progress(&window, 35, "单批索引较大，等待继续同步剩余批次…");
+            return Ok("请继续同步剩余批次".into());
+        }
+        let summary = node
+            .sync_volume_with_progress(session, path_ref, now, |pct, label| {
+                emit_usb_progress(&window, pct.max(25), label);
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(format!(
+            "已提交第 {} 代，发送 {} 封，接收 {} 封",
+            summary.generation, summary.sent, summary.received
+        ))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 #[tauri::command]
 fn authorize_core(path:String,state:tauri::State<AppState>)->Result<String,String> {
@@ -370,8 +448,8 @@ fn main() {
             std::fs::create_dir_all(&path)?;
             let node = Node::open(path.join("firefly.sqlite"))?;
             app.manage(AppState {
-                node: Mutex::new(node),
-                session: Mutex::new(None),
+                node: Arc::new(Mutex::new(node)),
+                session: Arc::new(Mutex::new(None)),
                 data_dir: path,
                 login_cooldowns: Mutex::new(HashMap::new()),
             });

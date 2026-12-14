@@ -6,6 +6,7 @@ import { scanQrFromFile } from './qrScan';
 
 type Contact = [Identity, string, boolean];
 type ContactVerificationEvent = { action: string; method: string; note: string; at_time: number };
+type QrCheckState = { matched: boolean; fp: string; nickname: string; message: string } | null;
 
 const METHOD_LABELS: Record<string, string> = {
   QR_PHOTO: '回传二维码照片核对',
@@ -52,7 +53,14 @@ export default function Contacts({
   const [card, setCard] = useState<Identity | null>(null);
   const [alias, setAlias] = useState('');
   const [code, setCode] = useState('');
-  const [matched, setMatched] = useState(false);
+  const [qrCheck, setQrCheck] = useState<QrCheckState>(null);
+  const [shortUnlocked, setShortUnlocked] = useState(false);
+  const [wordsUnlocked, setWordsUnlocked] = useState<[boolean, boolean, boolean, boolean]>([
+    false,
+    false,
+    false,
+    false,
+  ]);
   const [history, setHistory] = useState<ContactVerificationEvent[]>([]);
   const [confirmUnverify, setConfirmUnverify] = useState(false);
   const [error, setError] = useState('');
@@ -79,12 +87,18 @@ export default function Contacts({
       .catch(e => setError(String(e)));
   }, []);
 
+  function resetVerifyInputs() {
+    setCode('');
+    setQrCheck(null);
+    setShortUnlocked(false);
+    setWordsUnlocked([false, false, false, false]);
+    setConfirmUnverify(false);
+  }
+
   function select(id: Identity, source: Contact[] = list) {
     setCard(id);
     setAlias(source.find(([c]) => c.pk_fp === id.pk_fp)?.[1] || '');
-    setCode('');
-    setMatched(false);
-    setConfirmUnverify(false);
+    resetVerifyInputs();
     setError('');
     loadHistory(id.pk_fp);
   }
@@ -96,27 +110,77 @@ export default function Contacts({
         (other.nickname === id.nickname || shortId(other.pk_fp) === shortId(id.pk_fp)),
     );
 
-  async function save(verified: boolean) {
+  async function saveAliasOnly() {
     if (!card) return;
     try {
-      let method: string | null = null;
-      if (verified) {
-        if (code.trim()) {
-          if ((await verifyCode(card.pk_fp)) !== code.trim().toUpperCase()) {
-            throw Error('核验确认码不匹配');
-          }
-          method = 'VERIFY_CODE';
-        } else if (matched) {
-          method = 'IN_PERSON_WORDS';
-        } else {
-          throw Error('请输入 12 位确认码或勾选当面核对');
-        }
-      }
-      await invoke('save_contact', { card, alias, verified, method });
+      const currentEntry = list.find(([c]) => c.pk_fp === card.pk_fp);
+      await invoke('save_contact', {
+        card,
+        alias,
+        verified: Boolean(currentEntry?.[2]),
+        method: null,
+      });
       const next = await refresh();
-      select(card, next);
+      setCard(card);
+      setAlias(next.find(([c]) => c.pk_fp === card.pk_fp)?.[1] || alias);
       setInput('');
-      onToast(verified ? '已保存并升级为「已当面核验」' : '联系人与备注已保存');
+      setError('');
+      onToast(currentEntry ? '个人备注已保存' : '联系人与备注已保存');
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
+  async function commitVerification(method: 'QR_PHOTO' | 'VERIFY_CODE' | 'IN_PERSON_WORDS', message: string) {
+    if (!card) return;
+    await invoke('save_contact', { card, alias, verified: true, method });
+    const next = await refresh();
+    select(card, next);
+    setInput('');
+    onToast(message);
+  }
+
+  async function confirmQrVerify() {
+    if (!card) return;
+    setError('');
+    if (!qrCheck?.matched || qrCheck.fp !== card.pk_fp) {
+      setError('请先上传并核对与当前联系人一致的回传二维码照片');
+      return;
+    }
+    try {
+      await commitVerification('QR_PHOTO', '回传二维码完整指纹一致，已升级为「已当面核验」');
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
+  async function confirmVerifyCode() {
+    if (!card) return;
+    setError('');
+    const normalized = code.trim().toUpperCase();
+    if (!normalized) {
+      setError('请输入手机核验确认码');
+      return;
+    }
+    try {
+      if ((await verifyCode(card.pk_fp)) !== normalized) {
+        throw Error('核验确认码不匹配，请仔细核对 12 位确认码');
+      }
+      await commitVerification('VERIFY_CODE', '12 位核验确认码一致，已升级为「已当面核验」');
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
+  async function confirmInPerson() {
+    if (!card) return;
+    setError('');
+    if (!(shortUnlocked && wordsUnlocked.every(Boolean))) {
+      setError('请依次点击解锁短码及全部四个核验词后再确认');
+      return;
+    }
+    try {
+      await commitVerification('IN_PERSON_WORDS', '已完成短 ID 与四词当面核对，已升级为「已当面核验」');
     } catch (e) {
       setError(String(e));
     }
@@ -173,17 +237,24 @@ export default function Contacts({
   async function handleVerifyPhoto(file: File | undefined) {
     if (!file || !card) return;
     setError('');
+    setQrCheck(null);
     try {
       const text = await scanQrFromFile(file);
       const scanned = await invoke<Identity>('decode_card', { card: text });
       if (scanned.pk_fp !== card.pk_fp) {
-        throw Error('图片中的名片指纹与当前联系人不一致，请谨防冒充！');
+        const mismatchMsg = `图片名片（${scanned.nickname} · ${shortId(scanned.pk_fp)}）与当前联系人指纹不一致，请谨防冒充！`;
+        setQrCheck({ matched: false, fp: scanned.pk_fp, nickname: scanned.nickname, message: mismatchMsg });
+        setError(mismatchMsg);
+        return;
       }
-      await invoke('save_contact', { card, alias, verified: true, method: 'QR_PHOTO' });
-      const next = await refresh();
-      select(card, next);
-      onToast('回传二维码完整指纹一致，已升级为「已当面核验」');
+      setQrCheck({
+        matched: true,
+        fp: scanned.pk_fp,
+        nickname: scanned.nickname,
+        message: `✓ 回传二维码指纹与 ${scanned.nickname} (${shortId(scanned.pk_fp)}) 完全一致，请点击「确认二维码核验」`,
+      });
     } catch (e) {
+      setQrCheck(null);
       setError(String(e));
     }
   }
@@ -193,13 +264,16 @@ export default function Contacts({
     [c.nickname, name, shortId(c.pk_fp), c.pk_fp].some(s => s.toLowerCase().includes(q)),
   );
   const currentEntry = card ? list.find(([c]) => c.pk_fp === card.pk_fp) : undefined;
+  const words = card ? verifyWords(card.pk_fp) : [];
+  const unlockedCount = (shortUnlocked ? 1 : 0) + wordsUnlocked.filter(Boolean).length;
+  const allPillsUnlocked = shortUnlocked && wordsUnlocked.every(Boolean);
 
   return (
     <div className="page-wrap">
       <div className="page-header">
         <div>
           <h2>联系人与核验</h2>
-          <p className="sub">按当前账号严格隔离，支持二维码照片识别、12 位确认码与短 ID + 四词人工核验</p>
+          <p className="sub">按当前账号严格隔离，支持二维码照片比对、12 位确认码与短 ID + 四词防误点核验</p>
         </div>
         <div className="page-actions">
           <HelpButton onClick={() => onOpenHelp('contacts')} label="核验帮助" />
@@ -298,8 +372,9 @@ export default function Contacts({
                 </p>
               )}
 
+              {/* 1. 联系人概要操作条 */}
               <div className="card-box">
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: 10, marginBottom: 12 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: 10 }}>
                   <div>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                       <h3 style={{ margin: 0, fontSize: 18 }}>{alias || card.nickname}</h3>
@@ -310,7 +385,7 @@ export default function Contacts({
                       )}
                     </div>
                     <div className="muted mono" style={{ marginTop: 4 }}>
-                      {shortId(card.pk_fp)} · {verifyWords(card.pk_fp).join(' · ')}
+                      {shortId(card.pk_fp)} · {words.join(' · ')}
                     </div>
                   </div>
                   <div className="page-actions">
@@ -324,107 +399,130 @@ export default function Contacts({
                     )}
                   </div>
                 </div>
+              </div>
 
-                <div className="two-col-cards">
-                  <div className="card-box tinted">
-                    <strong style={{ fontSize: 13 }}>个人备注（本账号隔离）</strong>
-                    <label style={{ display: 'block', margin: '8px 0' }}>
-                      <input
-                        className="field-input"
-                        placeholder="如：母亲、张医生…"
-                        value={alias}
-                        onChange={e => setAlias(e.target.value)}
-                      />
-                    </label>
-                    <button type="button" className="soft-btn" onClick={() => save(false)}>
-                      保存联系人
-                    </button>
-                  </div>
+              {/* 2. 离线名片码区 */}
+              <IdentityCard identity={card} onToast={onToast} />
 
-                  <div className="card-box tinted">
-                    {currentEntry?.[2] ? (
-                      <>
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 10 }}>
-                          <strong style={{ fontSize: '0.93rem' }}>✓ 已当面核验 · 核验历史</strong>
-                          <button
-                            type="button"
-                            className="muted"
-                            style={{ fontSize: '0.84rem', textDecoration: 'underline' }}
-                            onClick={() => onOpenHelp('contacts')}
-                          >
-                            核验说明
-                          </button>
+              {/* 3. 个人备注区（紧邻离线名片码下方） */}
+              <div className="card-box" data-section="contact-remarks">
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+                  <strong style={{ fontSize: '0.94rem' }}>个人备注（本账号隔离）</strong>
+                  <span className="muted" style={{ fontSize: '0.8rem' }}>
+                    仅保存在当前登录账号本地，不影响对方原始昵称
+                  </span>
+                </div>
+                <div className="remarks-row">
+                  <input
+                    className="field-input"
+                    aria-label="个人备注"
+                    placeholder="如：母亲、张医生…"
+                    value={alias}
+                    onChange={e => setAlias(e.target.value)}
+                  />
+                  <button type="button" className="soft-btn" onClick={saveAliasOnly}>
+                    {currentEntry ? '保存备注' : '保存联系人'}
+                  </button>
+                </div>
+              </div>
+
+              {/* 4. 线下核验区（置于详情区最底部） */}
+              <div className="card-box verify-section" data-section="contact-verify">
+                {currentEntry?.[2] ? (
+                  <>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 10 }}>
+                      <strong style={{ fontSize: '0.95rem' }}>✓ 已当面核验 · 核验历史</strong>
+                      <button
+                        type="button"
+                        className="muted"
+                        style={{ fontSize: '0.84rem', textDecoration: 'underline' }}
+                        onClick={() => onOpenHelp('contacts')}
+                      >
+                        核验说明
+                      </button>
+                    </div>
+                    {(() => {
+                      const latestVerified = history.find(h => h.action === 'VERIFIED');
+                      return (
+                        <div className="verify-summary">
+                          <span className="badge badge-verified">✓ 当前已核验</span>
+                          <span className="muted" style={{ fontSize: '0.86rem' }}>
+                            {latestVerified
+                              ? `${new Date(latestVerified.at_time * 1000).toLocaleString()} · ${METHOD_LABELS[latestVerified.method] || latestVerified.method}`
+                              : '历史版本已核验（无详细时间记录）'}
+                          </span>
                         </div>
-                        {(() => {
-                          const latestVerified = history.find(h => h.action === 'VERIFIED');
-                          return (
-                            <div className="verify-summary">
-                              <span className="badge badge-verified">✓ 当前已核验</span>
-                              <span className="muted" style={{ fontSize: '0.86rem' }}>
-                                {latestVerified
-                                  ? `${new Date(latestVerified.at_time * 1000).toLocaleString()} · ${METHOD_LABELS[latestVerified.method] || latestVerified.method}`
-                                  : '历史版本已核验（无详细时间记录）'}
-                              </span>
-                            </div>
-                          );
-                        })()}
-                        {history.length > 0 && (
-                          <div className="verify-history-list">
-                            {history.map((ev, i) => (
-                              <div key={i} className="verify-history-row">
-                                <span>
-                                  <strong>{ev.action === 'VERIFIED' ? '升级为已核验' : '取消核验'}</strong>
-                                  <span className="muted"> · {METHOD_LABELS[ev.method] || ev.method}</span>
-                                </span>
-                                <span className="muted" style={{ fontSize: '0.8rem' }}>
-                                  {new Date(ev.at_time * 1000).toLocaleString()}
-                                </span>
-                              </div>
-                            ))}
+                      );
+                    })()}
+                    {history.length > 0 && (
+                      <div className="verify-history-list">
+                        {history.map((ev, i) => (
+                          <div key={i} className="verify-history-row">
+                            <span>
+                              <strong>{ev.action === 'VERIFIED' ? '升级为已核验' : '取消核验'}</strong>
+                              <span className="muted"> · {METHOD_LABELS[ev.method] || ev.method}</span>
+                            </span>
+                            <span className="muted" style={{ fontSize: '0.8rem' }}>
+                              {new Date(ev.at_time * 1000).toLocaleString()}
+                            </span>
                           </div>
-                        )}
-                        <div className="page-actions" style={{ marginTop: 12 }}>
-                          {!confirmUnverify ? (
-                            <button
-                              type="button"
-                              className="danger-link"
-                              onClick={() => setConfirmUnverify(true)}
-                            >
-                              取消核验
-                            </button>
-                          ) : (
-                            <>
-                              <button type="button" className="danger" onClick={doUnverify}>
-                                确认取消核验
-                              </button>
-                              <button
-                                type="button"
-                                className="secondary"
-                                onClick={() => setConfirmUnverify(false)}
-                              >
-                                保留
-                              </button>
-                            </>
-                          )}
-                        </div>
-                      </>
-                    ) : (
-                      <>
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
-                          <strong style={{ fontSize: '0.93rem' }}>线下当面核验闭环</strong>
+                        ))}
+                      </div>
+                    )}
+                    <div className="page-actions" style={{ marginTop: 12 }}>
+                      {!confirmUnverify ? (
+                        <button
+                          type="button"
+                          className="danger-link"
+                          onClick={() => setConfirmUnverify(true)}
+                        >
+                          取消核验
+                        </button>
+                      ) : (
+                        <>
+                          <button type="button" className="danger" onClick={doUnverify}>
+                            确认取消核验
+                          </button>
                           <button
                             type="button"
-                            className="muted"
-                            style={{ fontSize: '0.84rem', textDecoration: 'underline' }}
-                            onClick={() => onOpenHelp('contacts')}
+                            className="secondary"
+                            onClick={() => setConfirmUnverify(false)}
                           >
-                            如何核验？
+                            保留
                           </button>
+                        </>
+                      )}
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
+                      <div>
+                        <strong style={{ fontSize: '0.96rem' }}>线下核验闭环</strong>
+                        <p className="muted" style={{ margin: '2px 0 0', fontSize: '0.82rem' }}>
+                          核验仅在本地生效；以下三种方式任选其一完成核对并单独点击确认按钮升级
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        className="muted"
+                        style={{ fontSize: '0.84rem', textDecoration: 'underline' }}
+                        onClick={() => onOpenHelp('contacts')}
+                      >
+                        如何核验？
+                      </button>
+                    </div>
+
+                    <div className="verify-methods-stack">
+                      {/* 方式 1：上传回传二维码照片核验（独立确认按钮） */}
+                      <div className="verify-method-card" data-verify-method="qr">
+                        <div className="verify-method-head">
+                          <strong>方式一 · 上传回传二维码照片核验</strong>
+                          <span className="muted" style={{ fontSize: '0.8rem' }}>完整公钥指纹机器比对</span>
                         </div>
-                        <div className="scan-box" style={{ marginBottom: 10 }}>
-                          <span style={{ fontSize: '0.86rem' }}>📷 上传回传二维码照片自动核验</span>
+                        <div className="verify-method-row">
                           <label className="file-btn">
-                            选择二维码图片
+                            📷 选择二维码图片
                             <input
                               type="file"
                               accept="image/*"
@@ -435,51 +533,117 @@ export default function Contacts({
                               }}
                             />
                           </label>
+                          <button
+                            type="button"
+                            className="primary"
+                            disabled={!qrCheck?.matched}
+                            onClick={confirmQrVerify}
+                          >
+                            确认二维码核验
+                          </button>
                         </div>
-                        <label style={{ display: 'block', margin: '8px 0', fontSize: '0.88rem' }}>
-                          手机核验确认码
+                        {qrCheck && (
+                          <div className={`qr-match-banner ${qrCheck.matched ? 'ok' : 'err'}`} role="status">
+                            {qrCheck.message}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* 方式 2：手机 12 位核验确认码（独立确认按钮） */}
+                      <div className="verify-method-card" data-verify-method="code">
+                        <div className="verify-method-head">
+                          <strong>方式二 · 手机 12 位核验确认码</strong>
+                          <span className="muted" style={{ fontSize: '0.8rem' }}>通过 verify.html 离线对照生成</span>
+                        </div>
+                        <div className="verify-method-row">
                           <input
                             className="field-input mono"
+                            aria-label="手机核验确认码"
                             value={code}
                             placeholder="VRF-XXXX-XXXX-XXXX"
                             onChange={e => setCode(e.target.value)}
                           />
-                        </label>
-                        <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: '0.88rem', margin: '8px 0' }}>
-                          <input type="checkbox" checked={matched} onChange={e => setMatched(e.target.checked)} />
-                          已当面核对短 ID 和四个核验词
-                        </label>
-                        <button
-                          type="button"
-                          className="primary"
-                          disabled={!code.trim() && !matched}
-                          onClick={() => save(true)}
-                        >
-                          确认已当面核验
-                        </button>
-                        {history.length > 0 && (
-                          <div className="verify-history-list" style={{ marginTop: 12 }}>
-                            <strong style={{ fontSize: '0.82rem' }} className="muted">过往核验记录</strong>
-                            {history.map((ev, i) => (
-                              <div key={i} className="verify-history-row">
-                                <span>
-                                  <strong>{ev.action === 'VERIFIED' ? '升级为已核验' : '取消核验'}</strong>
-                                  <span className="muted"> · {METHOD_LABELS[ev.method] || ev.method}</span>
-                                </span>
-                                <span className="muted" style={{ fontSize: '0.8rem' }}>
-                                  {new Date(ev.at_time * 1000).toLocaleString()}
-                                </span>
-                              </div>
-                            ))}
-                          </div>
-                        )}
-                      </>
-                    )}
-                  </div>
-                </div>
-              </div>
+                          <button
+                            type="button"
+                            className="primary"
+                            disabled={!code.trim()}
+                            onClick={confirmVerifyCode}
+                          >
+                            确认码核验
+                          </button>
+                        </div>
+                      </div>
 
-              <IdentityCard identity={card} onToast={onToast} />
+                      {/* 方式 3：当面核对防误点解锁（短码 + 四个核验词共 5 项） */}
+                      <div className="verify-method-card" data-verify-method="in-person">
+                        <div className="verify-method-head">
+                          <strong>方式三 · 当面核对短码与四个提示词（防误点校验）</strong>
+                          <span className="muted" style={{ fontSize: '0.8rem' }}>
+                            已解锁 <b>{unlockedCount} / 5</b> 项
+                          </span>
+                        </div>
+                        <p className="muted" style={{ margin: '0 0 8px', fontSize: '0.82rem' }}>
+                          请与对方口头逐项核对无误后，依次点击下方全部 5 个校验项将其解锁，方可点击「确认已当面核验」：
+                        </p>
+                        <div className="verify-pills">
+                          <button
+                            type="button"
+                            className={`verify-pill mono ${shortUnlocked ? 'unlocked' : ''}`}
+                            aria-pressed={shortUnlocked}
+                            onClick={() => setShortUnlocked(v => !v)}
+                          >
+                            {shortUnlocked ? '✓' : '🔒'} 短码 · {shortId(card.pk_fp)}
+                          </button>
+                          {words.map((word, idx) => (
+                            <button
+                              key={`${word}-${idx}`}
+                              type="button"
+                              className={`verify-pill ${wordsUnlocked[idx] ? 'unlocked' : ''}`}
+                              aria-pressed={wordsUnlocked[idx]}
+                              onClick={() =>
+                                setWordsUnlocked(old => {
+                                  const next: [boolean, boolean, boolean, boolean] = [...old];
+                                  next[idx] = !next[idx];
+                                  return next;
+                                })
+                              }
+                            >
+                              {wordsUnlocked[idx] ? '✓' : '🔒'} 词{idx + 1} · {word}
+                            </button>
+                          ))}
+                        </div>
+                        <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 10 }}>
+                          <button
+                            type="button"
+                            className="primary"
+                            disabled={!allPillsUnlocked}
+                            onClick={confirmInPerson}
+                          >
+                            确认已当面核验
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+
+                    {history.length > 0 && (
+                      <div className="verify-history-list" style={{ marginTop: 14 }}>
+                        <strong style={{ fontSize: '0.82rem' }} className="muted">过往核验记录</strong>
+                        {history.map((ev, i) => (
+                          <div key={i} className="verify-history-row">
+                            <span>
+                              <strong>{ev.action === 'VERIFIED' ? '升级为已核验' : '取消核验'}</strong>
+                              <span className="muted"> · {METHOD_LABELS[ev.method] || ev.method}</span>
+                            </span>
+                            <span className="muted" style={{ fontSize: '0.8rem' }}>
+                              {new Date(ev.at_time * 1000).toLocaleString()}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
             </div>
           ) : (
             <div className="card-box tinted">
