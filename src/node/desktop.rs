@@ -148,7 +148,7 @@ impl Node {
             .filter(|v| matches!(v.as_str(), "light" | "dark"))
             .unwrap_or_else(|| "light".into());
         let font_size = get("ui_font_size")?
-            .filter(|v| matches!(v.as_str(), "small" | "medium" | "large"))
+            .filter(|v| matches!(v.as_str(), "small" | "medium" | "large" | "xlarge"))
             .unwrap_or_else(|| "medium".into());
         let auto_lock_minutes = get("auto_lock_minutes")?
             .and_then(|v| v.parse::<u64>().ok())
@@ -165,7 +165,7 @@ impl Node {
         if !matches!(theme, "light" | "dark") {
             return Err(NodeError::Invalid("无效的主题设置".into()));
         }
-        if !matches!(font_size, "small" | "medium" | "large") {
+        if !matches!(font_size, "small" | "medium" | "large" | "xlarge") {
             return Err(NodeError::Invalid("无效的字体大小设置".into()));
         }
         let tx = self.db.unchecked_transaction()?;

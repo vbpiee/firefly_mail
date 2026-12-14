@@ -1,5 +1,5 @@
 export type ThemeMode = 'light' | 'dark';
-export type FontSizeMode = 'small' | 'medium' | 'large';
+export type FontSizeMode = 'small' | 'medium' | 'large' | 'xlarge';
 
 export default function Preferences({
   theme,
@@ -65,6 +65,7 @@ export default function Preferences({
               ['small', '小'],
               ['medium', '中（默认）'],
               ['large', '大'],
+              ['xlarge', '超大'],
             ] as const
           ).map(([value, label]) => (
             <button

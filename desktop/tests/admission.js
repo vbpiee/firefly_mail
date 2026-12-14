@@ -1,21 +1,47 @@
 async function runAcceptance(fixture) {
   const observed = [];
-  const invoke = (cmd, args) => window.__TAURI_INTERNALS__.invoke(cmd, args);
-  const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const rawInvoke = (cmd, args) => window.__TAURI_INTERNALS__.invoke(cmd, args);
+  const trace = msg => rawInvoke('trace_acceptance', { msg }).catch(() => {});
+  const invoke = async (cmd, args) => {
+    if (cmd !== 'trace_acceptance' && cmd !== 'sleep_ms') {
+      window.__ff_in = 'invoke:' + cmd;
+    }
+    try {
+      return await rawInvoke(cmd, args);
+    } finally {
+      if (cmd !== 'trace_acceptance' && cmd !== 'sleep_ms') {
+        window.__ff_in = 'after:' + cmd;
+      }
+    }
+  };
+  const sleep = ms => rawInvoke('sleep_ms', { ms });
   const q = selector => document.querySelector(selector);
   const button = name => [...document.querySelectorAll('button')].find(b => (b.getAttribute('data-label') || b.textContent?.trim()) === name);
   let step = '打开桌面窗口';
+  window.__ff_step = step;
+  window.__ff_in = 'start';
+  window.addEventListener('error', e => trace('window.error: ' + e.message));
+  window.addEventListener('unhandledrejection', e => trace('unhandledrejection: ' + String(e.reason)));
   async function until(read, description) {
-    const end = Date.now() + 20000;
+    window.__ff_step = step;
+    window.__ff_in = 'until:' + description;
+    const start = Date.now();
+    const end = start + 20000;
+    let warned = false;
     do {
       const value = await read();
       if (value) return value;
+      if (!warned && Date.now() - start > 3000) {
+        warned = true;
+        trace('waiting >3s: ' + step + ' / ' + description);
+      }
       await sleep(50);
     } while (Date.now() < end);
     throw Error(step + ' / ' + description + ' / ' + document.body.innerText);
   }
-  async function click(name) { (await until(() => button(name), name)).click(); await sleep(70); }
+  async function click(name) { window.__ff_in = 'click:' + name; (await until(() => button(name), name)).click(); await sleep(70); }
   async function fill(selector, value) {
+    window.__ff_in = 'fill:' + selector;
     const el = await until(() => q(selector), selector);
     const prototype = Object.getPrototypeOf(el);
     Object.getOwnPropertyDescriptor(prototype, 'value').set.call(el, String(value));
@@ -23,6 +49,7 @@ async function runAcceptance(fixture) {
     await sleep(50);
   }
   async function login(name) {
+    trace('login: ' + name + ' (' + step + ')');
     await fill('.login input[list]',name);
     await fill('input[type=password]','fixture-only');
     await click('登录');
@@ -36,11 +63,13 @@ async function runAcceptance(fixture) {
     return result;
   }
   async function pick(name){
+    trace('pick: ' + name + ' (' + step + ')');
     await invoke('fixture_picker',{name});
     await click('选择 U 盘…');
     await until(()=>!q('article fieldset')?.disabled,'选盘完成');
   }
   async function receive(media, expected) {
+    trace('receive: ' + media + ' (' + step + ')');
     await click('U盘管理与同步');
     await pick(media);
     await click('接收邮件');
@@ -56,7 +85,10 @@ async function runAcceptance(fixture) {
     throw Error(cmd+' 意外成功');
   }
   try {
-    step='注册密码确认';
+    step='登录页项目简介与注册密码确认'; trace(step);
+    await click('项目简介');
+    await until(()=>q('[role=dialog]')?.textContent.includes('rc1.2'),'登录页项目简介弹窗');
+    await click('关闭');
     await click('创建账号');
     await fill('.login input[list]','验收账号');
     await fill('input[type=password]','12345');
@@ -95,7 +127,7 @@ async function runAcceptance(fixture) {
     await until(()=>q('article h3')?.innerText.includes('访客盘'),'访客权限');
     if(button('保存绑定'))throw Error('访客可见绑定按钮');
     observed.push('注册密码校验、身份名片与二维码、初始化空名单、保存绑定、跨账号访客隔离通过');
-    step='管理员设置';
+    step='管理员设置'; trace(step);
     await click('节点管理');
     const defaults = {direct_limit:20,public_limit:5,cold_limit:5,pow_bits:20};
     for(const [key,v] of Object.entries(defaults)) {
@@ -185,14 +217,17 @@ async function runAcceptance(fixture) {
     await click('传递报告');
     await until(()=>q('article').innerText.includes('空间配额 3'),'报告持久化');
     observed.push('管理员重新登录 · 指纹及全部配额保持一致，传递报告可回看');
-    step='私信与公共邮件';
+    step='私信与公共邮件'; trace(step);
     await click('新建邮件');
     if(!button('发送').disabled || !q('#address-search'))throw Error('空收件人仍可发送');
+    if(!q('.capacity-bar-wrap')?.textContent.includes('MiB') || !button('录制视频')) throw Error('写信页缺少剩余 MiB 空间或录制视频按钮');
+    if(!q('.ttl-select-wrap select')) throw Error('写信页缺少投递有效期选择');
     const [myId]=await invoke('identities');
     await denied('send_message',{sender:myId.pk_fp,recipient:'',subject:'',text:'test',kind:'DIRECT'},'私信须选择收件人');
     await click('新建公共邮件');
     if(!q('.public-address')?.textContent.includes('Public')||q('#address-search'))throw Error('公共收件人未固定');
     if(q('.public-address').textContent.includes('防留空误发'))throw Error('Public 旁仍存在多余括号提示');
+    if(button('录制视频')) throw Error('公共邮件不应显示录制视频按钮');
     await click('Public 广场');
     const publicRow=await until(()=>q('.list button'),'公共邮件');
     publicRow.click();
@@ -223,7 +258,7 @@ async function runAcceptance(fixture) {
     if(button('添加发件人为联系人（未核验）'))throw Error('自发公共邮件不应显示添加自己为联系人');
     observed.push('空私信被前后端拒绝，公共邮件固定 Public，自发公共邮件含接收时间，草稿保存删除与导入联系人选择收件人通过');
 
-    step='使用帮助与二维码图片识别';
+    step='使用帮助与二维码图片识别'; trace(step);
     await click('我的身份');
     await click('备份与恢复帮助');
     await until(()=>q('[role=dialog]')?.textContent.includes('18 个中文助记词'),'我的身份帮助弹窗');
@@ -248,7 +283,7 @@ async function runAcceptance(fixture) {
     await until(()=>!q('[role=dialog]')&&q('.identity-info')?.textContent.includes(myId.pk_fp),'jsQR 解码并导入二维码名片');
     observed.push('帮助弹窗与桌面端 jsQR 二维码图片识别导入通过');
 
-    step='同节点 A→B 投递与助记词/ffkey 备份恢复';
+    step='同节点 A→B 投递与助记词/ffkey 备份恢复'; trace(step);
     await click('锁定账号');await login('reader');
     await click('新建身份');
     await fill('[role=dialog] input','同节点收件分身');
@@ -267,10 +302,19 @@ async function runAcceptance(fixture) {
     await until(()=>q('article .body')?.textContent.includes('同机投递核对')&&!sameNodeRow.classList.contains('unread'),'阅读后标记已读');
     await click('锁定账号');await login('admin');
     await click('传递报告');
-    await until(()=>q('article').innerText.includes('1/1'),'reader 解锁收信后回执到达');
-    observed.push('同节点 A→B 锁屏隔离与解锁投递签收、未读转已读通过');
+    await until(()=>q('article').innerText.includes('同节点家书') && q('.delivery-chip.ok')?.textContent.includes('收件设备已确认接收 · '),'reader 解锁收信后回执及确认时间到达');
+    await fill('[aria-label="筛选投递状态"]','pending');
+    await until(()=>!q('.delivery-chip.ok'),'传递报告筛选待发生效');
+    await fill('[aria-label="筛选投递状态"]','confirmed');
+    await until(()=>q('.delivery-chip.ok') && q('article').innerText.includes('同节点家书'),'传递报告筛选已确认生效');
+    await fill('[aria-label="筛选投递状态"]','all');
+    await click('已发送');
+    const sentRow = await until(()=>[...document.querySelectorAll('.list button')].find(b=>b.textContent.includes('同节点家书')),'已发送邮件列表');
+    sentRow.click();
+    await until(()=>q('.delivery-chip.ok')?.textContent.includes('收件设备已确认接收 · '),'已发送邮件详情展示具体确认收件时间');
+    observed.push('同节点 A→B 锁屏隔离、传递报告筛选与已发送/报告确认时间展示通过');
 
-    step='附件预览、回复引用、联系人核验历史与显示安全设置';
+    step='附件预览、回复引用、联系人核验历史与显示安全设置'; trace(step);
     const toB64Url = arr => btoa(Array.from(arr, b => String.fromCharCode(b)).join('')).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
     // Valid 1x1 PNG
     const pngBytes = new Uint8Array([
@@ -303,8 +347,19 @@ async function runAcceptance(fixture) {
     const mediaRow = await until(()=>[...document.querySelectorAll('.list button')].find(b=>b.textContent.includes('多媒体附件与引用核对')),'reader 收到多媒体邮件');
     mediaRow.click();
     await until(()=>q('.attachments-section img')?.getAttribute('src')?.startsWith('blob:') && q('.attachments-section audio')?.getAttribute('src')?.startsWith('blob:'),'图片和音频内嵌预览');
+    if(!q('.attachments-section')?.textContent.includes('MiB')) throw Error('附件大小未以 MiB 显示');
+    await click('查看大图');
+    await until(()=>q('[role=dialog] img'),'打开图片大图预览');
+    await click('放大图片');
+    await until(()=>q('.zoom-readout')?.textContent==='125%','图片放大至 125%');
+    await click('⛶ 全屏');
+    await until(()=>q('.modal-fullscreen'),'图片预览切换全屏');
+    await click('关闭');
     await click('▶ 播放视频');
     await until(()=>q('[role=dialog] video')?.getAttribute('src')?.startsWith('blob:'),'弹窗播放视频');
+    await click('⛶ 全屏');
+    await until(()=>q('.modal-fullscreen'),'视频弹窗切换全屏');
+    await click('退出全屏');
     await click('关闭');
     await click('添加发件人为联系人（未核验）');
     await until(()=>!button('添加发件人为联系人（未核验）') && q('.mail-meta')?.textContent.includes('! 未核验'),'导入发件人为未核验联系人');
@@ -321,19 +376,48 @@ async function runAcceptance(fixture) {
     await until(()=>q('article input[type=checkbox]') && q('article').innerText.includes('取消核验'),'取消核验后恢复输入框并记录历史');
     await click('显示与安全设置');
     await click('🌙 夜晚模式');
-    await click('大');
+    await click('超大');
     await fill('article select','30');
-    await until(()=>document.documentElement.dataset.theme==='dark' && document.documentElement.dataset.fontSize==='large','应用夜晚模式与大字号');
+    await until(()=>document.documentElement.dataset.theme==='dark' && document.documentElement.dataset.fontSize==='xlarge','应用夜晚模式与超大字号');
     await click('锁定账号');await login('reader');
-    if(document.documentElement.dataset.theme!=='dark' || document.documentElement.dataset.fontSize!=='large') throw Error('主题或字号未持久化');
+    if(document.documentElement.dataset.theme!=='dark' || document.documentElement.dataset.fontSize!=='xlarge') throw Error('主题或超大字号未持久化');
     await click('显示与安全设置');
     if(q('article select')?.value!=='30') throw Error('自动锁屏设置未持久化');
     await click('☀️ 浅色模式');
     await click('中（默认）');
     await fill('article select','15');
-    observed.push('图片/音频内嵌预览与视频弹窗播放、回复带出邮件历史、已核验历史与取消核验、夜晚模式/字号/自动锁屏持久化通过');
 
-    step='助记词/ffkey 备份恢复、个人盘待发队列与登录防爆破';
+    // Verify sidebar version modal and same-account dual-identity reply + header identity filter
+    if(!q('.version-btn')?.textContent.includes('rc1.2')) throw Error('左下角版本号未显示 rc1.2');
+    await click('项目简介');
+    await until(()=>q('[role=dialog]')?.textContent.includes('ffusb/3.1'),'左下角版本号弹窗展示项目简介');
+    await click('关闭');
+    await click('新建身份');
+    await fill('[role=dialog] input','同账号分身二');
+    await click('保存身份');
+    await until(async()=>(await invoke('identities')).length===2,'创建同账号第二个身份');
+    const readerIds = await invoke('identities');
+    const idOne = readerIds.find(i=>i.pk_fp===readerId.pk_fp);
+    const idTwo = readerIds.find(i=>i.pk_fp!==readerId.pk_fp);
+    await invoke('send_message',{sender:idTwo.pk_fp,kind:'DIRECT',recipient:JSON.stringify(idOne),subject:'同账号互发测试',text:'同账号双身份互发回复核对',ttlDays:3,attachments:[]});
+    await click('收件箱');
+    const selfMutualRow = await until(()=>[...document.querySelectorAll('.list button')].find(b=>b.textContent.includes('同账号互发测试')),'同账号双身份互发收件');
+    selfMutualRow.click();
+    await until(()=>button('回复发件人'),'同账号不同身份互发显示回复按钮');
+    if(button('添加发件人为联系人（未核验）')) throw Error('不应提示导入自己的分身为联系人');
+    await click('回复发件人');
+    await until(()=>q('.composer select')?.value===idOne.pk_fp && q('.recipient-chip')?.textContent.includes('同账号分身二'),'回复自动选用原收件分身并带出原发件人');
+    await click('返回邮箱');
+    await fill('#active-sender-select', idTwo.pk_fp);
+    const filterBox = await until(()=>q('input[aria-label="仅显示当前身份邮件"]'),'身份筛选勾选框');
+    filterBox.click();
+    await until(()=>![...document.querySelectorAll('.list button')].some(b=>b.textContent.includes('同账号互发测试')),'按身份二筛选隐藏发给身份一的邮件');
+    await fill('#active-sender-select', idOne.pk_fp);
+    await until(()=>[...document.querySelectorAll('.list button')].some(b=>b.textContent.includes('同账号互发测试')),'切回身份一显示发给身份一的邮件');
+    filterBox.click();
+    observed.push('图片缩放全屏/视频全屏、回复带出历史、同账号互发可回复与身份筛选、夜晚模式/超大字号/自动锁屏及项目简介弹窗通过');
+
+    step='助记词/ffkey 备份恢复、个人盘待发队列与登录防爆破'; trace(step);
     await click('锁定账号');await login('验收账号');
     await click('我的身份');
     const [backupTarget]=await invoke('identities');

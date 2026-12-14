@@ -6,16 +6,21 @@ use tauri::State;
 use zeroize::Zeroizing;
 
 #[tauri::command]
-pub async fn choose_folder(window:tauri::WebviewWindow) -> Result<Option<String>, String> {
+pub async fn choose_folder(#[allow(unused_variables)] window:tauri::WebviewWindow) -> Result<Option<String>, String> {
     #[cfg(feature="gui-acceptance")]
-    if let Some(path)=crate::gui_acceptance::pick(){return Ok(Some(path))}
-    let (send,recv)=std::sync::mpsc::channel();
-    let dialog_window=window.clone();
-    window.run_on_main_thread(move||{let _=send.send(native_folder(dialog_window));}).map_err(|e|e.to_string())?;
-    tauri::async_runtime::spawn_blocking(move||recv.recv().map_err(|e|e.to_string())?).await.map_err(|e|e.to_string())?
+    {
+        return crate::gui_acceptance::pick().ok_or_else(|| "fixture_picker 未预设目录".to_string()).map(Some);
+    }
+    #[cfg(not(feature="gui-acceptance"))]
+    {
+        let (send,recv)=std::sync::mpsc::channel();
+        let dialog_window=window.clone();
+        window.run_on_main_thread(move||{let _=send.send(native_folder(dialog_window));}).map_err(|e|e.to_string())?;
+        tauri::async_runtime::spawn_blocking(move||recv.recv().map_err(|e|e.to_string())?).await.map_err(|e|e.to_string())?
+    }
 }
 
-#[cfg(target_os="macos")]
+#[cfg(all(not(feature="gui-acceptance"), target_os="macos"))]
 fn native_folder(_:tauri::WebviewWindow)->Result<Option<String>,String>{
     use objc2_app_kit::{NSOpenPanel,NSModalResponseOK};
     use objc2_foundation::NSString;
@@ -28,7 +33,7 @@ fn native_folder(_:tauri::WebviewWindow)->Result<Option<String>,String>{
     Ok(panel.URL().and_then(|url|url.path()).map(|path|path.to_string()))
 }
 
-#[cfg(target_os="windows")]
+#[cfg(all(not(feature="gui-acceptance"), target_os="windows"))]
 fn native_folder(window:tauri::WebviewWindow)->Result<Option<String>,String>{
     use windows::Win32::{Foundation::ERROR_CANCELLED,System::Com::{CoCreateInstance,CoTaskMemFree,CLSCTX_INPROC_SERVER},
         UI::Shell::{FileOpenDialog,IFileOpenDialog,FOS_PICKFOLDERS,FOS_FORCEFILESYSTEM,SIGDN_FILESYSPATH}};
@@ -50,7 +55,7 @@ fn native_folder(window:tauri::WebviewWindow)->Result<Option<String>,String>{
     }
 }
 
-#[cfg(not(any(target_os="windows",target_os="macos")))]
+#[cfg(all(not(feature="gui-acceptance"), not(any(target_os="windows",target_os="macos"))))]
 fn native_folder(_:tauri::WebviewWindow)->Result<Option<String>,String>{Err("当前平台不支持桌面选盘".into())}
 
 fn has_marker(root: &Path) -> bool {

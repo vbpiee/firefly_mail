@@ -5,8 +5,10 @@ import './style.css';
 import appIconUrl from './assets/app-icon.png';
 import AdminPolicy from './AdminPolicy';
 import AdminAccounts from './AdminAccounts';
-import AttachmentPreview, { Attachment } from './AttachmentPreview';
+import AboutModal, { APP_VERSION, PROTOCOL_LABEL } from './AboutModal';
+import AttachmentPreview, { Attachment, formatMiB } from './AttachmentPreview';
 import Preferences, { FontSizeMode, ThemeMode } from './Preferences';
+import VideoRecorderModal from './VideoRecorderModal';
 import Usb from './Usb';
 import Contacts from './Contacts';
 import Recipients, { Contact } from './Recipients';
@@ -14,8 +16,10 @@ import { Identity, IdentitySettingRow, IdentityWorkspace, shortId } from './Iden
 import { HelpButton, HelpModal, HelpTopic } from './HelpModal';
 
 type Kind = 'DIRECT' | 'PUBLIC';
+type TtlDays = 3 | 7 | 14;
 type Draft = {
   kind?: Kind;
+  ttl_days?: TtlDays;
   subject: string;
   text: string;
   recipient: string;
@@ -24,6 +28,7 @@ type Draft = {
   attachments: Attachment[];
 };
 type Address = { nickname: string | null; pk_fp: string };
+type DeliveryTuple = [string, boolean, boolean, number | null];
 type Mail = {
   kind: Kind;
   sent: number | null;
@@ -35,7 +40,7 @@ type Mail = {
   html: string;
   is_read?: boolean;
   body: { subject: string; body_markdown?: string; attachments: Attachment[] };
-  delivery: null | { expires: number; recipients: [string, boolean, boolean][] };
+  delivery: null | { expires: number; recipients: DeliveryTuple[] };
 };
 type Counts = {
   inbox: number;
@@ -86,14 +91,18 @@ function Delivery({ mail, resolve }: { mail: Mail; resolve: (fp: string, fallbac
         </b>
       </div>
       <div className="delivery-chips">
-        {delivery.recipients.map(([fp, ok, written]) => (
+        {delivery.recipients.map(([fp, ok, written, confirmedAt]) => (
           <span
             key={fp}
             className={`delivery-chip ${ok ? 'ok' : written ? 'written' : ''}`}
             title={fp}
           >
             {ok ? '✓' : written ? '💾' : '⏳'} {resolve(fp).name} ({shortId(fp)}) ·{' '}
-            {ok ? '收件设备已确认接收' : written ? '已写入 U 盘 · 回执未到' : '本地待发'}
+            {ok
+              ? `收件设备已确认接收${confirmedAt ? ' · ' + time(confirmedAt) : ''}`
+              : written
+              ? '已写入 U 盘 · 回执未到'
+              : '本地待发'}
           </span>
         ))}
       </div>
@@ -119,11 +128,13 @@ function Login({
   theme,
   lockReason,
   onToggleTheme,
+  onOpenAbout,
   onLogin,
 }: {
   theme: ThemeMode;
   lockReason: string;
   onToggleTheme: () => void;
+  onOpenAbout: () => void;
   onLogin: (name: string, previousFailures?: number) => void;
 }) {
   const [accounts, setAccounts] = useState<string[]>([]);
@@ -133,6 +144,7 @@ function Login({
   const [create, setCreate] = useState(false);
   const [busy, setBusy] = useState(false);
   const [cooldown, setCooldown] = useState(0);
+  const cooldownUntilRef = useRef(0);
   const [error, setError] = useState('');
 
   useEffect(() => {
@@ -144,17 +156,21 @@ function Login({
   async function refreshCooldown(name: string) {
     const trimmed = name.trim();
     if (!trimmed || create) {
+      cooldownUntilRef.current = 0;
       setCooldown(0);
       return;
     }
     try {
-      setCooldown(await invoke<number>('login_lock_remaining', { username: trimmed }));
+      const rem = await invoke<number>('login_lock_remaining', { username: trimmed });
+      cooldownUntilRef.current = rem > 0 ? Date.now() + rem * 1000 : 0;
+      setCooldown(rem);
     } catch {
       // Ignore pre-check error
     }
   }
 
   useEffect(() => {
+    cooldownUntilRef.current = 0;
     setCooldown(0);
     if (create) {
       return;
@@ -167,10 +183,18 @@ function Login({
 
   useEffect(() => {
     if (cooldown <= 0) return;
-    const t = setInterval(() => {
-      setCooldown(c => (c > 1 ? c - 1 : 0));
-    }, 1000);
-    return () => clearInterval(t);
+    const syncRemaining = () => {
+      const rem = Math.max(0, Math.ceil((cooldownUntilRef.current - Date.now()) / 1000));
+      setCooldown(rem);
+    };
+    const t = setInterval(syncRemaining, 250);
+    window.addEventListener('focus', syncRemaining);
+    document.addEventListener('visibilitychange', syncRemaining);
+    return () => {
+      clearInterval(t);
+      window.removeEventListener('focus', syncRemaining);
+      document.removeEventListener('visibilitychange', syncRemaining);
+    };
   }, [cooldown > 0]);
 
   async function submit(e: React.FormEvent) {
@@ -211,14 +235,24 @@ function Login({
 
   return (
     <main className="login">
-      <button
-        type="button"
-        className="secondary login-theme-btn"
-        data-label="切换主题"
-        onClick={onToggleTheme}
-      >
-        {theme === 'dark' ? '☀️ 浅色模式' : '🌙 夜晚模式'}
-      </button>
+      <div className="login-top-actions">
+        <button
+          type="button"
+          className="secondary"
+          data-label="项目简介"
+          onClick={onOpenAbout}
+        >
+          项目简介 ({APP_VERSION})
+        </button>
+        <button
+          type="button"
+          className="secondary"
+          data-label="切换主题"
+          onClick={onToggleTheme}
+        >
+          {theme === 'dark' ? '☀️ 浅色模式' : '🌙 夜晚模式'}
+        </button>
+      </div>
       <form className="login-card" onSubmit={submit}>
         <div className="login-brand">
           <img className="login-icon" src={appIconUrl} alt="萤火之光" />
@@ -327,6 +361,7 @@ function Mailbox({
   onChangeTheme,
   onChangeFontSize,
   onChangeAutoLock,
+  onOpenAbout,
   onLock,
 }: {
   account: string;
@@ -338,6 +373,7 @@ function Mailbox({
   onChangeTheme: (next: ThemeMode) => void;
   onChangeFontSize: (next: FontSizeMode) => void;
   onChangeAutoLock: (minutes: number) => void;
+  onOpenAbout: () => void;
   onLock: (reason?: string) => void;
 }) {
   const [folder, setFolder] = useState('INBOX');
@@ -372,10 +408,16 @@ function Mailbox({
 
   const [reportRows, setReportRows] = useState<[number, string][]>([]);
   const [reportTab, setReportTab] = useState<'delivery' | 'logs'>('delivery');
+  const [reportStatusFilter, setReportStatusFilter] = useState<'all' | 'pending' | 'written' | 'confirmed' | 'expired'>('all');
+  const [reportSenderFilter, setReportSenderFilter] = useState('all');
+  const [reportQuery, setReportQuery] = useState('');
   const [sent, setSent] = useState<Mail[]>([]);
 
+  const [filterByIdentity, setFilterByIdentity] = useState(false);
   const [chosen, setChosen] = useState<Identity[]>([]);
   const [kind, setKind] = useState<Kind>('DIRECT');
+  const [ttlDays, setTtlDays] = useState<TtlDays>(7);
+  const [recorderOpen, setRecorderOpen] = useState(false);
   const [contacts, setContacts] = useState<Contact[]>([]);
   const [subject, setSubject] = useState('');
   const [text, setText] = useState('');
@@ -507,20 +549,25 @@ function Mailbox({
     await reloadCounts();
   }
 
+  const isMailPanel = panel === 'mail';
   useEffect(() => {
+    if (!isMailPanel) return;
     let current = true;
     invoke<Mail[]>('archives', { origin: folder })
       .then(rows => {
         if (current) {
           setMessages(rows);
-          setSelected(null);
+          setSelected(old =>
+            old ? rows.find(r => r.id === old.id && r.owner === old.owner) || null : null,
+          );
         }
       })
       .catch(e => setError(String(e)));
+    reloadCounts();
     return () => {
       current = false;
     };
-  }, [folder]);
+  }, [folder, isMailPanel]);
 
   function resolveParty(fp: string, fallback?: string | null) {
     const me = ids.find(i => i.pk_fp === fp);
@@ -554,6 +601,7 @@ function Mailbox({
   ) {
     setDraftId('');
     setKind(mode);
+    setTtlDays(7);
     setChosen(to ? [to] : []);
     setSubject(title);
     setText(initialText);
@@ -573,6 +621,9 @@ function Mailbox({
 
   function replyTo(mail: Mail) {
     if (!mail.sender) return;
+    if (folder === 'INBOX' && ids.some(id => id.pk_fp === mail.owner)) {
+      setSender(mail.owner);
+    }
     const rawTitle = mail.body.subject || '无主题';
     const replyTitle = rawTitle.startsWith('回复：') ? rawTitle : `回复：${rawTitle}`;
     const senderInfo = resolveParty(mail.sender.pk_fp, mail.sender.nickname);
@@ -606,7 +657,7 @@ function Mailbox({
   async function saveDraft() {
     const id = draftId || crypto.randomUUID();
     const attachments = [...savedFiles, ...(await Promise.all(files.map(attachment)))];
-    await invoke('save_draft', { id, draft: { kind, subject, text, recipient, sender, reply, attachments } });
+    await invoke('save_draft', { id, draft: { kind, ttl_days: ttlDays, subject, text, recipient, sender, reply, attachments } });
     await reloadCounts();
     await openDrafts();
     notify('草稿已加密保存');
@@ -635,6 +686,7 @@ function Mailbox({
     }
     setDraftId(id);
     setKind(mode);
+    setTtlDays(d.ttl_days === 3 || d.ttl_days === 14 ? d.ttl_days : 7);
     setChosen(cards);
     setSubject(d.subject);
     setText(d.text);
@@ -664,17 +716,26 @@ function Mailbox({
     notify('身份已创建，建议立即备份 18 词助记词');
   }
 
+  const limitBytes = kind === 'PUBLIC' ? 2 * 1024 * 1024 : 20 * 1024 * 1024;
+  const textUtf8Bytes = new TextEncoder().encode(subject).length + new TextEncoder().encode(text).length + 512;
+  const headerReserveBytes = 1280 + (kind === 'DIRECT' ? Math.max(1, chosen.length) * 180 : 0);
+  const encodedAttachBytes =
+    savedFiles.reduce((n, a) => n + Math.ceil(a.size_bytes / 3) * 4 + 120, 0) +
+    files.reduce((n, f) => n + Math.ceil(f.size / 3) * 4 + 120, 0);
+  const usedBytes = headerReserveBytes + textUtf8Bytes + encodedAttachBytes;
+  const remainingBytes = Math.max(0, limitBytes - usedBytes);
+  const remainingRawAttachBytes = Math.max(0, Math.floor((remainingBytes - 120) * 3 / 4));
+  const capacityPct = Math.min(100, Math.round((usedBytes / limitBytes) * 100));
+
   async function send() {
-    const totalBytes =
-      files.reduce((n, f) => n + f.size, 0) + savedFiles.reduce((n, a) => n + a.size_bytes, 0);
     if (kind === 'PUBLIC') {
       const hasVideo =
         files.some(f => /\.(mp4|webm)$/i.test(f.name)) ||
         savedFiles.some(a => /\.(mp4|webm)$/i.test(a.filename));
       if (hasVideo) throw Error('公共邮件禁止附带视频文件');
-      if (totalBytes > 2 * 1024 * 1024) throw Error('公共邮件附件与内容总量超过 2 MiB 上限');
-    } else if (totalBytes > 20 * 1024 * 1024) {
-      throw Error('私信附件总量超过 20 MiB 上限');
+      if (usedBytes > limitBytes) throw Error('公共邮件附件与内容总量超过 2 MiB 上限');
+    } else if (usedBytes > limitBytes) {
+      throw Error('私信附件与正文编码后总量超过 20 MiB 上限');
     }
 
     await invoke('send_message', {
@@ -684,11 +745,13 @@ function Mailbox({
       subject,
       text,
       replyToId: reply,
+      ttlDays,
       attachments: [...savedFiles, ...(await Promise.all(files.map(attachment)))],
     });
     if (draftId) await invoke('delete_draft', { id: draftId });
     setSubject('');
     setText('');
+    setTtlDays(7);
     setChosen([]);
     setFiles([]);
     setSavedFiles([]);
@@ -725,11 +788,17 @@ function Mailbox({
 
   const identity = ids.find(i => i.pk_fp === sender);
   const q = query.trim().toLowerCase();
-  const visibleMessages = messages.filter(m => {
+  const baseFolderMessages = messages.filter(m => {
     if (
       folder === 'OUTBOX' &&
       !(m.delivery && m.delivery.expires * 1000 > Date.now() && m.delivery.recipients.some(([, ok, written]) => !ok && !written))
     ) {
+      return false;
+    }
+    return true;
+  });
+  const visibleMessages = baseFolderMessages.filter(m => {
+    if (filterByIdentity && sender && folder !== 'PUBLIC' && m.owner !== sender) {
       return false;
     }
     if (!q) return true;
@@ -744,6 +813,31 @@ function Mailbox({
       .join(' ')
       .toLowerCase();
     return hay.includes(q);
+  });
+
+  const rq = reportQuery.trim().toLowerCase();
+  const trackedSent = sent.filter(m => {
+    const recs = m.delivery?.recipients || [];
+    if (!recs.length) return false;
+    if (reportSenderFilter !== 'all' && m.owner !== reportSenderFilter) return false;
+    const allConfirmed = recs.every(([, ok]) => ok);
+    const isExpired = (m.delivery?.expires || 0) * 1000 < Date.now();
+    const hasWrittenPending = recs.some(([, ok, written]) => !ok && written);
+    const hasLocalPending = recs.some(([, ok, written]) => !ok && !written);
+    if (reportStatusFilter === 'confirmed' && !allConfirmed) return false;
+    if (reportStatusFilter === 'written' && (allConfirmed || !hasWrittenPending)) return false;
+    if (reportStatusFilter === 'pending' && (allConfirmed || isExpired || !hasLocalPending)) return false;
+    if (reportStatusFilter === 'expired' && (allConfirmed || !isExpired)) return false;
+    if (!rq) return true;
+    const hay = [
+      m.body.subject,
+      m.sender?.nickname || '',
+      shortId(m.owner),
+      ...m.recipients.map(r => `${r.nickname || ''} ${resolveParty(r.pk_fp, r.nickname).name} ${shortId(r.pk_fp)}`),
+    ]
+      .join(' ')
+      .toLowerCase();
+    return hay.includes(rq);
   });
 
   const isSelectedSenderMine = Boolean(selected?.sender && ids.some(id => id.pk_fp === selected.sender!.pk_fp));
@@ -794,10 +888,10 @@ function Mailbox({
         <div className="topbar-spacer" />
 
         <div className="topbar-identity">
-          <label htmlFor="active-sender-select">发信身份</label>
           <select
             id="active-sender-select"
             aria-label="当前发信身份"
+            title={identity ? `${identity.nickname} · ${identity.pk_fp}` : '尚无发信身份'}
             value={sender}
             onChange={e => setSender(e.target.value)}
           >
@@ -808,6 +902,15 @@ function Mailbox({
               </option>
             ))}
           </select>
+          <label className="identity-filter-toggle" title="仅显示当前选中身份收发的邮件，避免误看或用错身份回复">
+            <input
+              type="checkbox"
+              aria-label="仅显示当前身份邮件"
+              checked={filterByIdentity}
+              onChange={e => setFilterByIdentity(e.target.checked)}
+            />
+            <span>仅显示身份「{identity?.nickname || '当前身份'}」的邮件</span>
+          </label>
         </div>
 
         <div className="topbar-status">
@@ -880,7 +983,13 @@ function Mailbox({
                   className={`nav-btn ${panel === 'mail' && folder === key ? 'chosen' : ''}`}
                   onClick={() => {
                     go('mail');
-                    setFolder(key);
+                    if (folder === key && panel === 'mail') {
+                      setSelected(null);
+                      refreshMail().catch(e => setError(String(e)));
+                    } else {
+                      setSelected(null);
+                      setFolder(key);
+                    }
                   }}
                 >
                   <span className="nav-btn-label">{folders[key]}</span>
@@ -907,7 +1016,13 @@ function Mailbox({
               className={`nav-btn ${panel === 'mail' && folder === 'PUBLIC' ? 'chosen' : ''}`}
               onClick={() => {
                 go('mail');
-                setFolder('PUBLIC');
+                if (folder === 'PUBLIC' && panel === 'mail') {
+                  setSelected(null);
+                  refreshMail().catch(e => setError(String(e)));
+                } else {
+                  setSelected(null);
+                  setFolder('PUBLIC');
+                }
               }}
             >
               <span className="nav-btn-label">Public 广场</span>
@@ -971,7 +1086,15 @@ function Mailbox({
 
           <div className="sidebar-foot">
             <div>全离线本地加密存储</div>
-            <div>协议 ffusb/3.1 · v=31</div>
+            <div>协议 {PROTOCOL_LABEL}</div>
+            <button
+              type="button"
+              className="version-btn"
+              data-label="项目简介"
+              onClick={onOpenAbout}
+            >
+              版本 {APP_VERSION} · 项目简介
+            </button>
           </div>
         </nav>
 
@@ -979,7 +1102,11 @@ function Mailbox({
           <div className="list-head">
             <div className="list-title-row">
               <h2>{folders[folder]}</h2>
-              <span>{visibleMessages.length} 封</span>
+              <span>
+                {filterByIdentity && sender && folder !== 'PUBLIC'
+                  ? `已筛选 ${visibleMessages.length} / ${baseFolderMessages.length} 封`
+                  : `${visibleMessages.length} 封`}
+              </span>
             </div>
             {folder === 'OUTBOX' && (
               <p className="muted" style={{ margin: '0 0 8px', fontSize: '0.8rem', lineHeight: 1.35 }}>
@@ -1172,14 +1299,56 @@ function Mailbox({
               )}
               {reportTab === 'delivery' ? (
                 <div className="list-stack" style={{ gap: 12 }}>
-                  {sent
-                    .filter(m => m.delivery?.recipients.length)
-                    .map(m => (
-                      <section key={m.id} className="card-box">
-                        <h3 style={{ marginTop: 0, fontSize: 15 }}>{m.body.subject || '无主题'}</h3>
-                        <Delivery mail={m} resolve={resolveParty} />
-                      </section>
-                    ))}
+                  <div className="report-filter-bar card-box tinted">
+                    <select
+                      aria-label="筛选投递状态"
+                      className="field-select"
+                      value={reportStatusFilter}
+                      onChange={e => setReportStatusFilter(e.target.value as typeof reportStatusFilter)}
+                    >
+                      <option value="all">全部状态</option>
+                      <option value="pending">含本地待发</option>
+                      <option value="written">已写盘 · 回执未到</option>
+                      <option value="confirmed">已全部确认接收</option>
+                      <option value="expired">已到期未集齐</option>
+                    </select>
+                    <select
+                      aria-label="筛选发信身份"
+                      className="field-select"
+                      value={reportSenderFilter}
+                      onChange={e => setReportSenderFilter(e.target.value)}
+                    >
+                      <option value="all">全部发信身份</option>
+                      {ids.map(id => (
+                        <option key={id.pk_fp} value={id.pk_fp}>
+                          {id.nickname} · {shortId(id.pk_fp)}
+                        </option>
+                      ))}
+                    </select>
+                    <input
+                      aria-label="搜索传递报告"
+                      className="field-input"
+                      placeholder="搜索主题、收件人备注或短 ID..."
+                      value={reportQuery}
+                      onChange={e => setReportQuery(e.target.value)}
+                    />
+                  </div>
+                  {trackedSent.map(m => (
+                    <section key={m.id} className="card-box">
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', flexWrap: 'wrap', gap: 8, marginBottom: 8 }}>
+                        <h3 style={{ margin: 0, fontSize: '1.05rem' }}>{m.body.subject || '无主题'}</h3>
+                        <span className="muted" style={{ fontSize: '0.82rem' }}>
+                          发信 {time(m.sent)} · 有效期至 {m.delivery ? time(m.delivery.expires) : '未记录'}
+                        </span>
+                      </div>
+                      <Delivery mail={m} resolve={resolveParty} />
+                    </section>
+                  ))}
+                  {!trackedSent.length && sent.some(m => m.delivery?.recipients.length) && (
+                    <div className="card-box tinted">
+                      <p className="muted" style={{ margin: 0 }}>当前筛选条件下没有匹配的发件投递记录</p>
+                    </div>
+                  )}
                   {!sent.some(m => m.delivery?.recipients.length) && reportRows.length > 0 && (
                     <div className="card-box">
                       {reportRows.map(([t, note], i) => (
@@ -1290,12 +1459,45 @@ function Mailbox({
                 <label className="composer-label" htmlFor="compose-subject">
                   主题
                 </label>
-                <input
-                  id="compose-subject"
-                  placeholder="请输入邮件主题..."
-                  value={subject}
-                  onChange={e => setSubject(e.target.value)}
-                />
+                <div className="compose-subject-row">
+                  <input
+                    id="compose-subject"
+                    placeholder="请输入邮件主题..."
+                    value={subject}
+                    onChange={e => setSubject(e.target.value)}
+                  />
+                  <label className="ttl-select-wrap">
+                    <span>投递有效期</span>
+                    <select
+                      aria-label="投递有效期"
+                      value={ttlDays}
+                      onChange={e => setTtlDays(Number(e.target.value) as TtlDays)}
+                    >
+                      <option value={3}>3 天</option>
+                      <option value={7}>7 天（默认）</option>
+                      <option value={14}>14 天</option>
+                    </select>
+                  </label>
+                </div>
+              </div>
+
+              <div className="capacity-bar-wrap" data-label="剩余可用空间">
+                <div className="capacity-meta">
+                  <span>
+                    已用 <b>{formatMiB(usedBytes)}</b> / {formatMiB(limitBytes)}（含编码开销）
+                  </span>
+                  <span className={usedBytes > limitBytes ? 'error' : 'muted'}>
+                    {usedBytes > limitBytes
+                      ? `超出上限 ${formatMiB(usedBytes - limitBytes)}`
+                      : `剩余可用 ${formatMiB(remainingBytes)}（可添原始附件约 ${formatMiB(remainingRawAttachBytes)}）`}
+                  </span>
+                </div>
+                <div className="capacity-track">
+                  <div
+                    className={`capacity-fill ${usedBytes > limitBytes ? 'over' : capacityPct > 80 ? 'warn' : ''}`}
+                    style={{ width: `${capacityPct}%` }}
+                  />
+                </div>
               </div>
 
               <div className="composer-editor-wrap">
@@ -1331,9 +1533,19 @@ function Mailbox({
                       }}
                     />
                   </label>
+                  {kind === 'DIRECT' && (
+                    <button
+                      type="button"
+                      className="soft-btn"
+                      data-label="录制视频"
+                      onClick={() => setRecorderOpen(true)}
+                    >
+                      🎥 录制视频
+                    </button>
+                  )}
                   {savedFiles.map((a, i) => (
                     <span key={`saved-${i}`} className="badge badge-muted">
-                      {a.filename} ({a.size_bytes} B)
+                      {a.filename} ({formatMiB(a.size_bytes)})
                       <button
                         type="button"
                         onClick={() => setSavedFiles(old => old.filter((_, idx) => idx !== i))}
@@ -1344,7 +1556,7 @@ function Mailbox({
                   ))}
                   {files.map((f, i) => (
                     <span key={`new-${i}`} className="badge badge-muted">
-                      {f.name} ({f.size} B)
+                      {f.name} ({formatMiB(f.size)})
                       <button type="button" onClick={() => setFiles(old => old.filter((_, idx) => idx !== i))}>
                         ×
                       </button>
@@ -1358,7 +1570,7 @@ function Mailbox({
                   <button
                     type="button"
                     className="primary"
-                    disabled={busy || !identity || (kind === 'DIRECT' && !chosen.length)}
+                    disabled={busy || !identity || (kind === 'DIRECT' && !chosen.length) || usedBytes > limitBytes}
                     onClick={() => run(send)}
                   >
                     {kind === 'PUBLIC' ? '发送至 Public' : '发送'}
@@ -1370,7 +1582,7 @@ function Mailbox({
             <div className="page-wrap">
               <div className="reader-toolbar">
                 <div className="page-actions">
-                  {selected.sender && !isSelectedSenderMine && (
+                  {selected.sender && (folder === 'INBOX' || !isSelectedSenderMine) && (
                     <button
                       type="button"
                       className="primary"
@@ -1531,6 +1743,16 @@ function Mailbox({
         </div>
       )}
 
+      <VideoRecorderModal
+        open={recorderOpen}
+        maxRawBytes={remainingRawAttachBytes}
+        onClose={() => setRecorderOpen(false)}
+        onAttach={file => {
+          setFiles(old => [...old, file]);
+          notify(`已录制并添加视频附件：${file.name}`);
+        }}
+      />
+
       <HelpModal topic={helpTopic} onClose={() => setHelpTopic(null)} />
 
       {toast && (
@@ -1546,12 +1768,13 @@ function App() {
   const [account, setAccount] = useState('');
   const [previousFailures, setPreviousFailures] = useState(0);
   const [lockReason, setLockReason] = useState('');
+  const [aboutOpen, setAboutOpen] = useState(false);
   const [theme, setTheme] = useState<ThemeMode>(
     () => (localStorage.getItem('ff_theme') === 'dark' ? 'dark' : 'light'),
   );
   const [fontSize, setFontSize] = useState<FontSizeMode>(() => {
     const saved = localStorage.getItem('ff_font_size');
-    return saved === 'small' || saved === 'large' ? saved : 'medium';
+    return saved === 'small' || saved === 'large' || saved === 'xlarge' ? saved : 'medium';
   });
   const [autoLockMinutes, setAutoLockMinutes] = useState(15);
   const [dataDir, setDataDir] = useState('');
@@ -1575,7 +1798,12 @@ function App() {
     }>('get_ui_prefs')
       .then(p => {
         if (p.theme === 'light' || p.theme === 'dark') setTheme(p.theme);
-        if (p.font_size === 'small' || p.font_size === 'medium' || p.font_size === 'large') {
+        if (
+          p.font_size === 'small' ||
+          p.font_size === 'medium' ||
+          p.font_size === 'large' ||
+          p.font_size === 'xlarge'
+        ) {
           setFontSize(p.font_size);
         }
         if (typeof p.auto_lock_minutes === 'number') setAutoLockMinutes(p.auto_lock_minutes);
@@ -1611,35 +1839,42 @@ function App() {
     }
   }
 
-  return account ? (
-    <Mailbox
-      key={account}
-      account={account}
-      previousFailures={previousFailures}
-      theme={theme}
-      fontSize={fontSize}
-      autoLockMinutes={autoLockMinutes}
-      dataDir={dataDir}
-      onChangeTheme={updateTheme}
-      onChangeFontSize={updateFontSize}
-      onChangeAutoLock={updateAutoLock}
-      onLock={reason => {
-        setAccount('');
-        setPreviousFailures(0);
-        setLockReason(reason || '');
-      }}
-    />
-  ) : (
-    <Login
-      theme={theme}
-      lockReason={lockReason}
-      onToggleTheme={() => updateTheme(theme === 'dark' ? 'light' : 'dark')}
-      onLogin={(name, fails = 0) => {
-        setLockReason('');
-        setPreviousFailures(fails);
-        setAccount(name);
-      }}
-    />
+  return (
+    <>
+      {account ? (
+        <Mailbox
+          key={account}
+          account={account}
+          previousFailures={previousFailures}
+          theme={theme}
+          fontSize={fontSize}
+          autoLockMinutes={autoLockMinutes}
+          dataDir={dataDir}
+          onChangeTheme={updateTheme}
+          onChangeFontSize={updateFontSize}
+          onChangeAutoLock={updateAutoLock}
+          onOpenAbout={() => setAboutOpen(true)}
+          onLock={reason => {
+            setAccount('');
+            setPreviousFailures(0);
+            setLockReason(reason || '');
+          }}
+        />
+      ) : (
+        <Login
+          theme={theme}
+          lockReason={lockReason}
+          onToggleTheme={() => updateTheme(theme === 'dark' ? 'light' : 'dark')}
+          onOpenAbout={() => setAboutOpen(true)}
+          onLogin={(name, fails = 0) => {
+            setLockReason('');
+            setPreviousFailures(fails);
+            setAccount(name);
+          }}
+        />
+      )}
+      <AboutModal open={aboutOpen} onClose={() => setAboutOpen(false)} />
+    </>
   );
 }
 

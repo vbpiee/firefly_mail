@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 
 export type Attachment = {
   filename: string;
@@ -14,11 +14,11 @@ const ALLOWED_AUDIO_MIMES = new Set(['audio/mpeg', 'audio/ogg', 'audio/wav', 'au
 const ALLOWED_VIDEO_MIMES = new Set(['video/mp4', 'video/webm']);
 const ALLOWED_TEXT_MIMES = new Set(['text/plain', 'text/markdown']);
 
-function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes < 0) return '0 B';
-  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
-  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
-  return `${bytes} B`;
+export function formatMiB(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0.00 MiB';
+  const mib = bytes / (1024 * 1024);
+  if (mib < 0.01) return '< 0.01 MiB';
+  return `${mib.toFixed(2)} MiB`;
 }
 
 function classifyMime(mimeType: string): PreviewKind {
@@ -51,7 +51,16 @@ type PreparedAttachment = {
 
 export default function AttachmentPreview({ attachments }: { attachments: Attachment[] }) {
   const [activeVideoIdx, setActiveVideoIdx] = useState<number | null>(null);
+  const [videoFullscreen, setVideoFullscreen] = useState(false);
+
   const [activeImageIdx, setActiveImageIdx] = useState<number | null>(null);
+  const [imageFullscreen, setImageFullscreen] = useState(false);
+  const [zoom, setZoom] = useState(1);
+  const [pan, setPan] = useState({ x: 0, y: 0 });
+  const [naturalScale, setNaturalScale] = useState(1);
+  const dragRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
+  const [dragging, setDragging] = useState(false);
+
   const [expandedText, setExpandedText] = useState<Record<number, boolean>>({});
 
   const prepared = useMemo<PreparedAttachment[]>(() => {
@@ -77,7 +86,11 @@ export default function AttachmentPreview({ attachments }: { attachments: Attach
 
   useEffect(() => {
     setActiveVideoIdx(null);
+    setVideoFullscreen(false);
     setActiveImageIdx(null);
+    setImageFullscreen(false);
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
     setExpandedText({});
     return () => {
       for (const entry of prepared) {
@@ -89,21 +102,42 @@ export default function AttachmentPreview({ attachments }: { attachments: Attach
   }, [prepared]);
 
   useEffect(() => {
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
+    setImageFullscreen(false);
+    setNaturalScale(1);
+  }, [activeImageIdx]);
+
+  useEffect(() => {
+    setVideoFullscreen(false);
+  }, [activeVideoIdx]);
+
+  useEffect(() => {
     if (activeVideoIdx === null && activeImageIdx === null) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        setActiveVideoIdx(null);
-        setActiveImageIdx(null);
+        if (imageFullscreen) setImageFullscreen(false);
+        else if (videoFullscreen) setVideoFullscreen(false);
+        else {
+          setActiveVideoIdx(null);
+          setActiveImageIdx(null);
+        }
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [activeVideoIdx, activeImageIdx]);
+  }, [activeVideoIdx, activeImageIdx, imageFullscreen, videoFullscreen]);
 
   if (!attachments.length) return null;
 
   const activeVideo = activeVideoIdx !== null ? prepared[activeVideoIdx] : null;
   const activeImage = activeImageIdx !== null ? prepared[activeImageIdx] : null;
+
+  function adjustZoom(nextZoom: number) {
+    const clamped = Math.min(4, Math.max(0.25, Math.round(nextZoom * 100) / 100));
+    setZoom(clamped);
+    if (clamped <= 1) setPan({ x: 0, y: 0 });
+  }
 
   return (
     <div className="attachments-section">
@@ -114,7 +148,7 @@ export default function AttachmentPreview({ attachments }: { attachments: Attach
       <div className="attachment-preview-grid">
         {prepared.map((entry, idx) => {
           const { item, kind, blobUrl, textContent } = entry;
-          const sizeLabel = formatBytes(item.size_bytes);
+          const sizeLabel = formatMiB(item.size_bytes);
 
           if (kind === 'image') {
             return (
@@ -238,22 +272,39 @@ export default function AttachmentPreview({ attachments }: { attachments: Attach
             if (e.target === e.currentTarget) setActiveVideoIdx(null);
           }}
         >
-          <section className="card modal-video" role="dialog" aria-modal="true" aria-labelledby="video-modal-title">
+          <section
+            className={`card modal-video ${videoFullscreen ? 'modal-fullscreen' : ''}`}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="video-modal-title"
+          >
             <div className="modal-head">
               <h3 id="video-modal-title" className="ellipsis">🎬 {activeVideo.item.filename}</h3>
-              <button
-                type="button"
-                className="icon-close"
-                aria-label="关闭视频播放"
-                onClick={() => setActiveVideoIdx(null)}
-              >
-                ✕
-              </button>
+              <div className="viewer-toolbar">
+                <button
+                  type="button"
+                  className="secondary attach-action-btn"
+                  data-label={videoFullscreen ? '退出全屏' : '⛶ 全屏'}
+                  onClick={() => setVideoFullscreen(v => !v)}
+                >
+                  {videoFullscreen ? '退出全屏' : '⛶ 全屏'}
+                </button>
+                <button
+                  type="button"
+                  className="icon-close"
+                  aria-label="关闭视频播放"
+                  onClick={() => setActiveVideoIdx(null)}
+                >
+                  ✕
+                </button>
+              </div>
             </div>
-            <video controls autoPlay playsInline src={activeVideo.blobUrl} className="modal-video-player" />
+            <div className="modal-media-body">
+              <video controls autoPlay playsInline src={activeVideo.blobUrl} className="modal-video-player" />
+            </div>
             <div className="modal-actions">
               <a className="soft-btn" download={activeVideo.item.filename} href={activeVideo.blobUrl}>
-                下载视频 ({formatBytes(activeVideo.item.size_bytes)})
+                下载视频 ({formatMiB(activeVideo.item.size_bytes)})
               </a>
               <button type="button" className="primary" onClick={() => setActiveVideoIdx(null)}>
                 关闭
@@ -270,24 +321,123 @@ export default function AttachmentPreview({ attachments }: { attachments: Attach
             if (e.target === e.currentTarget) setActiveImageIdx(null);
           }}
         >
-          <section className="card modal-video" role="dialog" aria-modal="true" aria-labelledby="image-modal-title">
+          <section
+            className={`card modal-video ${imageFullscreen ? 'modal-fullscreen' : ''}`}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="image-modal-title"
+          >
             <div className="modal-head">
               <h3 id="image-modal-title" className="ellipsis">🖼️ {activeImage.item.filename}</h3>
-              <button
-                type="button"
-                className="icon-close"
-                aria-label="关闭图片预览"
-                onClick={() => setActiveImageIdx(null)}
-              >
-                ✕
-              </button>
+              <div className="viewer-toolbar">
+                <button
+                  type="button"
+                  className="secondary attach-action-btn"
+                  data-label="缩小图片"
+                  aria-label="缩小图片"
+                  onClick={() => adjustZoom(zoom - 0.25)}
+                >
+                  －
+                </button>
+                <span className="zoom-readout" data-label="图片缩放比例">{Math.round(zoom * 100)}%</span>
+                <button
+                  type="button"
+                  className="secondary attach-action-btn"
+                  data-label="放大图片"
+                  aria-label="放大图片"
+                  onClick={() => adjustZoom(zoom + 0.25)}
+                >
+                  ＋
+                </button>
+                <button
+                  type="button"
+                  className="secondary attach-action-btn"
+                  onClick={() => {
+                    setZoom(1);
+                    setPan({ x: 0, y: 0 });
+                  }}
+                >
+                  适应窗口
+                </button>
+                <button
+                  type="button"
+                  className="secondary attach-action-btn"
+                  onClick={() => {
+                    setZoom(naturalScale);
+                    setPan({ x: 0, y: 0 });
+                  }}
+                >
+                  1:1
+                </button>
+                <button
+                  type="button"
+                  className="secondary attach-action-btn"
+                  data-label={imageFullscreen ? '退出全屏' : '⛶ 全屏'}
+                  onClick={() => setImageFullscreen(v => !v)}
+                >
+                  {imageFullscreen ? '退出全屏' : '⛶ 全屏'}
+                </button>
+                <button
+                  type="button"
+                  className="icon-close"
+                  aria-label="关闭图片预览"
+                  onClick={() => setActiveImageIdx(null)}
+                >
+                  ✕
+                </button>
+              </div>
             </div>
-            <div className="modal-image-wrap">
-              <img src={activeImage.blobUrl} alt={activeImage.item.filename} className="modal-image-view" />
+            <div
+              className={`image-stage ${zoom > 1 ? (dragging ? 'grabbing' : 'grab') : ''}`}
+              onWheel={e => {
+                e.preventDefault();
+                adjustZoom(zoom + (e.deltaY < 0 ? 0.15 : -0.15));
+              }}
+              onPointerDown={e => {
+                if (zoom <= 1) return;
+                (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+                dragRef.current = { startX: e.clientX, startY: e.clientY, origX: pan.x, origY: pan.y };
+                setDragging(true);
+              }}
+              onPointerMove={e => {
+                if (!dragRef.current) return;
+                setPan({
+                  x: dragRef.current.origX + (e.clientX - dragRef.current.startX),
+                  y: dragRef.current.origY + (e.clientY - dragRef.current.startY),
+                });
+              }}
+              onPointerUp={() => {
+                dragRef.current = null;
+                setDragging(false);
+              }}
+              onPointerCancel={() => {
+                dragRef.current = null;
+                setDragging(false);
+              }}
+            >
+              <img
+                src={activeImage.blobUrl}
+                alt={activeImage.item.filename}
+                draggable={false}
+                onLoad={e => {
+                  const img = e.currentTarget;
+                  if (img.clientWidth > 0 && img.naturalWidth > 0) {
+                    const ratio = img.naturalWidth / img.clientWidth;
+                    setNaturalScale(Math.min(4, Math.max(1, Math.round(ratio * 100) / 100)));
+                  }
+                }}
+                style={{
+                  transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
+                }}
+                className="modal-image-view"
+              />
             </div>
             <div className="modal-actions">
+              <span className="muted" style={{ fontSize: '0.82rem', marginRight: 'auto' }}>
+                支持滚轮缩放，放大后可鼠标拖动查看细节
+              </span>
               <a className="soft-btn" download={activeImage.item.filename} href={activeImage.blobUrl}>
-                保存图片 ({formatBytes(activeImage.item.size_bytes)})
+                保存图片 ({formatMiB(activeImage.item.size_bytes)})
               </a>
               <button type="button" className="primary" onClick={() => setActiveImageIdx(null)}>
                 关闭

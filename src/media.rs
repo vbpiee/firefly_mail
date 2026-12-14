@@ -518,8 +518,29 @@ pub fn merge(base: &Snapshot, delta: &Snapshot) -> Result<Snapshot> {
     }
     Ok(out)
 }
+fn is_expired(expires_at: u64, now: u64) -> bool {
+    now > expires_at.saturating_add(43200)
+}
+
 /// A carried payload may be removed only after checking every recipient's signed receipt.
-fn validate_retention(old: &Snapshot, new: &Snapshot) -> Result<()> {
+/// Expired entries (past expires_at + 12h grace) may only be pruned when `prune_before_now` is trusted.
+fn validate_retention(old: &Snapshot, new: &Snapshot, prune_before_now: Option<u64>) -> Result<()> {
+    let mut live_fps = std::collections::BTreeSet::new();
+    if prune_before_now.is_some() {
+        for v in &new.index {
+            if let Some(h_val) = v.get("header") {
+                if let Ok(h) = serde_json::from_value::<crate::protocol::Header>(h_val.clone()) {
+                    live_fps.insert(h.sender_fp);
+                    live_fps.extend(h.recipient_fps);
+                }
+            }
+        }
+        for r in &new.receipts {
+            if let Ok(receipt) = serde_json::from_value::<crate::protocol::Receipt>(r.clone()) {
+                live_fps.insert(receipt.receiver_fp);
+            }
+        }
+    }
     for (name, prior, next) in [
         ("users", &old.users, &new.users),
         ("receipts", &old.receipts, &new.receipts),
@@ -529,7 +550,19 @@ fn validate_retention(old: &Snapshot, new: &Snapshot) -> Result<()> {
             .map(|v| Ok((line_key(v, name)?, v)))
             .collect::<Result<_>>()?;
         for v in prior {
-            if map.get(&line_key(v, name)?) != Some(&v) {
+            let key = line_key(v, name)?;
+            if map.get(&key) != Some(&v) {
+                if let Some(now) = prune_before_now {
+                    if name == "receipts" {
+                        if let Ok(receipt) = serde_json::from_value::<crate::protocol::Receipt>(v.clone()) {
+                            if is_expired(receipt.expires_at, now) {
+                                continue;
+                            }
+                        }
+                    } else if name == "users" && !live_fps.contains(&key) {
+                        continue;
+                    }
+                }
                 return Err(bad("prior evidence removed"));
             }
         }
@@ -550,7 +583,18 @@ fn validate_retention(old: &Snapshot, new: &Snapshot) -> Result<()> {
         .collect::<Result<_>>()?;
     for v in &old.index {
         let id = line_key(v, "index")?;
-        let after = index.get(&id).ok_or(bad("prior header removed"))?;
+        let Some(after) = index.get(&id) else {
+            if let Some(now) = prune_before_now {
+                if let Some(h_val) = v.get("header") {
+                    if let Ok(header) = serde_json::from_value::<crate::protocol::Header>(h_val.clone()) {
+                        if is_expired(header.expires_at, now) {
+                            continue;
+                        }
+                    }
+                }
+            }
+            return Err(bad("prior header removed"));
+        };
         if *after == v {
             continue;
         }
@@ -614,6 +658,26 @@ pub fn publish<F: Fn() -> bool>(
     snapshot: &Snapshot,
     fully_scanned: bool,
     owner_unlocked: F,
+) -> Result<Commit> {
+    publish_with_prune(
+        root,
+        previous,
+        initial_or_owner_config,
+        snapshot,
+        fully_scanned,
+        owner_unlocked,
+        None,
+    )
+}
+
+pub fn publish_with_prune<F: Fn() -> bool>(
+    root: &Path,
+    previous: Option<&Recovered>,
+    initial_or_owner_config: Option<&[u8]>,
+    snapshot: &Snapshot,
+    fully_scanned: bool,
+    owner_unlocked: F,
+    prune_before_now: Option<u64>,
 ) -> Result<Commit> {
     directory(root)?;
     let lock_path = root.join(".firefly.lock");
@@ -681,7 +745,7 @@ pub fn publish<F: Fn() -> bool>(
         }
     }
     if let Some(p) = previous {
-        validate_retention(&p.snapshot, snapshot)?;
+        validate_retention(&p.snapshot, snapshot, prune_before_now)?;
     }
     let generation = previous.map_or(1, |p| p.commit.generation + 1);
     let parent = previous.map(|p| p.commit.commit_id.clone());
@@ -975,7 +1039,7 @@ mod tests {
         let mut newer = old.clone();
         newer.index[0]["role"] = Value::String("EVIDENCE".into());
         newer.payloads.clear();
-        assert!(validate_retention(&old, &newer).is_err());
+        assert!(validate_retention(&old, &newer, None).is_err());
     }
     #[test]
     fn cursor_carries_valid_long_line_across_batches() {

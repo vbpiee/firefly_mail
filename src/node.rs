@@ -1086,14 +1086,74 @@ impl Node {
     }
 
     pub fn recipient_status(&self, session:&Session, header:&Header) -> Result<Vec<(String,bool,bool)>> {
+        Ok(self
+            .recipient_status_detailed(session, header)?
+            .into_iter()
+            .map(|(fp, confirmed, written, _)| (fp, confirmed, written))
+            .collect())
+    }
+
+    pub fn recipient_status_detailed(
+        &self,
+        session: &Session,
+        header: &Header,
+    ) -> Result<Vec<(String, bool, bool, Option<u64>)>> {
         let mut states = Vec::new();
         for fp in &header.recipient_fps {
-            let confirmed = self.db.query_row("SELECT EXISTS(SELECT 1 FROM sender_evidence WHERE account_id=?1 AND sender_fp=?2 AND mail_id=?3 AND receiver_fp=?4)",
-                params![session.account_id,header.sender_fp,header.mail_id,fp],|r|r.get(0))?;
-            let written = self.db.query_row("SELECT EXISTS(SELECT 1 FROM usb_written WHERE mail_id=?1 AND receiver_fp=?2)",params![header.mail_id,fp],|r|r.get(0))?;
-            states.push((fp.clone(),confirmed,written));
+            let bundle: Option<Vec<u8>> = self
+                .db
+                .query_row(
+                    "SELECT bundle FROM sender_evidence WHERE account_id=?1 AND sender_fp=?2 AND mail_id=?3 AND receiver_fp=?4",
+                    params![session.account_id, header.sender_fp, header.mail_id, fp],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let confirmed = bundle.is_some();
+            let confirmed_at = bundle.and_then(|raw| {
+                serde_json::from_slice::<(Header, PublicIdentity, PublicIdentity, Receipt)>(&raw)
+                    .ok()
+                    .map(|(_, _, _, r)| r.confirmed_at)
+            });
+            let written = self.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM usb_written WHERE mail_id=?1 AND receiver_fp=?2)",
+                params![header.mail_id, fp],
+                |r| r.get(0),
+            )?;
+            states.push((fp.clone(), confirmed, written, confirmed_at));
         }
         Ok(states)
+    }
+
+    /// Guard time-driven cleanup against CMOS clock resets or severe clock jumps.
+    pub fn clock_is_trusted(&self, now: u64) -> Result<bool> {
+        const MIN_PLAUSIBLE_EPOCH: u64 = 1_700_000_000;
+        const MAX_BACKWARD_SKEW: u64 = 3600;
+        const MAX_FORWARD_JUMP: u64 = 365 * 86400;
+        if now < MIN_PLAUSIBLE_EPOCH {
+            return Ok(false);
+        }
+        let prev: Option<u64> = self
+            .db
+            .query_row(
+                "SELECT value FROM desktop_settings WHERE key='last_trusted_clock'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|v| v.parse::<u64>().ok());
+        if let Some(last) = prev {
+            if now.saturating_add(MAX_BACKWARD_SKEW) < last
+                || now > last.saturating_add(MAX_FORWARD_JUMP)
+            {
+                return Ok(false);
+            }
+        }
+        let highest = prev.map_or(now, |p| p.max(now));
+        self.db.execute(
+            "INSERT INTO desktop_settings VALUES('last_trusted_clock',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [highest.to_string()],
+        )?;
+        Ok(true)
     }
 
     pub fn scan_import(
@@ -1324,6 +1384,10 @@ impl Node {
         self.check_volume_access(session, &old.config)?;
         let admission = self.scan_import(path, &old, core, now)?;
         let count = self.process_unlocked(session, now)?;
+        let clock_trusted = self.clock_is_trusted(now)?;
+        if clock_trusted {
+            self.gc(now, true)?;
+        }
         let delta = self.export_set(&old.config.bound_mail_fps, old.config.usb_type == "CORE_NODE", now)?;
         let mut merged = media::merge(&old.snapshot, &delta)?;
         let identities: std::collections::BTreeMap<String, PublicIdentity> = merged.users.iter()
@@ -1350,7 +1414,52 @@ impl Node {
                 merged.payloads.remove(&header.mail_id);
             }
         }
-        let commit = media::publish(path, Some(&old), None, &merged, true, || false)?;
+        let mut expired_pruned = 0usize;
+        if clock_trusted {
+            merged.index.retain(|row| {
+                let expired = serde_json::from_value::<Header>(row["header"].clone())
+                    .ok()
+                    .is_some_and(|h| now > h.expires_at.saturating_add(43200));
+                if expired {
+                    if let Some(id) = row.get("header").and_then(|h| h.get("mail_id")).and_then(|v| v.as_str()) {
+                        merged.payloads.remove(id);
+                    }
+                    expired_pruned += 1;
+                }
+                !expired
+            });
+            merged.receipts.retain(|row| {
+                serde_json::from_value::<Receipt>(row.clone())
+                    .ok()
+                    .is_none_or(|r| now <= r.expires_at.saturating_add(43200))
+            });
+            let mut active_fps = std::collections::BTreeSet::new();
+            for row in &merged.index {
+                if let Ok(h) = serde_json::from_value::<Header>(row["header"].clone()) {
+                    active_fps.insert(h.sender_fp);
+                    active_fps.extend(h.recipient_fps);
+                }
+            }
+            for row in &merged.receipts {
+                if let Ok(r) = serde_json::from_value::<Receipt>(row.clone()) {
+                    active_fps.insert(r.receiver_fp);
+                }
+            }
+            merged.users.retain(|row| {
+                serde_json::from_value::<PublicIdentity>(row.clone())
+                    .ok()
+                    .is_none_or(|u| active_fps.contains(&u.pk_fp))
+            });
+        }
+        let commit = media::publish_with_prune(
+            path,
+            Some(&old),
+            None,
+            &merged,
+            true,
+            || false,
+            clock_trusted.then_some(now),
+        )?;
         let tx=self.db.unchecked_transaction()?;
         for row in &merged.index {
             if row["role"] != "CARRY" {continue}
@@ -1365,7 +1474,12 @@ impl Node {
             }
         }
         tx.commit()?;
-        self.save_report(session, now, &format!("U盘 {} 第 {} 代，{admission}，接收 {} 封", old.config.usb_uuid, commit.generation, count))?;
+        let prune_note = if expired_pruned > 0 {
+            format!("，清理盘上过期 {expired_pruned} 封")
+        } else {
+            String::new()
+        };
+        self.save_report(session, now, &format!("U盘 {} 第 {} 代，{admission}，接收 {} 封{prune_note}", old.config.usb_uuid, commit.generation, count))?;
         Ok((commit.generation, count))
     }
 }
@@ -1696,6 +1810,102 @@ mod rc1_regression_tests {
         node.set_auto_lock_minutes(&session, 30)?;
         let prefs2 = node.ui_preferences()?;
         assert_eq!((prefs2.theme.as_str(), prefs2.font_size.as_str(), prefs2.auto_lock_minutes), ("dark", "large", 30));
+        Ok(())
+    }
+
+    #[test]
+    fn transport_media_and_relay_expiry_gc_with_clock_protection() -> anyhow::Result<()> {
+        let node = Node::memory()?;
+        let alice = node.create_account("alice-id", "alice", "Firefly#2026")?;
+        let bob = node.create_account("bob-id", "bob", "Firefly#2026")?;
+        let a_id = node.create_identity_with_seed(&alice, "Alice")?;
+        let b_id = node.create_identity_with_seed(&bob, "Bob")?;
+
+        let mut sec_a = node.identity_secret(&alice, &a_id.pk_fp)?;
+        let sk_a = ed25519_dalek::SigningKey::from_bytes(&sec_a[..32].try_into().unwrap());
+        sec_a.zeroize();
+
+        let base: u64 = 1_750_000_000;
+        let short_body = protocol::Body {
+            subject: "3天失效信件".into(),
+            body_markdown: "3天后过期应被清理".into(),
+            reply_to_id: None,
+            tags: vec![],
+            attachments: vec![],
+        };
+        let long_body = protocol::Body {
+            subject: "7天广播通知".into(),
+            body_markdown: "第4天仍有效".into(),
+            reply_to_id: None,
+            tags: vec![],
+            attachments: vec![],
+        };
+        let (h_short, p_short) = protocol::create_mail(&a_id, &sk_a, &[b_id.clone()], &short_body, base, base + 3 * 86400, "NORMAL")?;
+        let (h_long, p_long) = protocol::create_mail(&a_id, &sk_a, &[], &long_body, base, base + 7 * 86400, "NORMAL")?;
+        node.compose(&alice, &h_short, &p_short, &short_body, base)?;
+        node.compose(&alice, &h_long, &p_long, &long_body, base)?;
+
+        let usb = tempfile::tempdir()?;
+        let cfg = UsbConfig::signed(
+            &ed25519_dalek::SigningKey::from_bytes(&[12; 32]),
+            "FIREFLY_NODE",
+            1,
+            vec![a_id.pk_fp.clone()],
+        )?;
+        media::publish(usb.path(), None, Some(&serde_jcs::to_vec(&cfg)?), &Snapshot::default(), true, || true)?;
+        node.sync_volume(&alice, usb.path(), base + 10)?;
+        let snap_gen2 = media::recover(usb.path())?.snapshot;
+        assert_eq!(snap_gen2.index.len(), 2);
+        assert_eq!(snap_gen2.payloads.len(), 2);
+
+        // Suspicious backward clock jump (2 hours back): clock_is_trusted must return false and preserve data.
+        assert!(!node.clock_is_trusted(base - 7200)?);
+
+        // Advance past 3d + 12h grace period (still before 7d).
+        let after_short_expiry = base + 3 * 86400 + 43201;
+        node.sync_volume(&alice, usb.path(), after_short_expiry)?;
+
+        let snap_gen3 = media::recover(usb.path())?.snapshot;
+        assert_eq!(snap_gen3.index.len(), 1);
+        assert!(snap_gen3.payloads.contains_key(&h_long.mail_id));
+        assert!(!snap_gen3.payloads.contains_key(&h_short.mail_id));
+
+        // Node relay only holds the 7-day mail; Alice's personal SENT archive keeps both.
+        let relay_count: u64 = node.db.query_row("SELECT count(*) FROM relay", [], |r| r.get(0))?;
+        assert_eq!(relay_count, 1);
+        assert!(node.read_archive(&alice, &h_short.mail_id, &a_id.pk_fp, "SENT").is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn recipient_status_detailed_returns_confirmed_timestamp_and_xlarge_font() -> anyhow::Result<()> {
+        let node = Node::memory()?;
+        let alice = node.create_account("alice-id", "alice", "Firefly#2026")?;
+        let a1 = node.create_identity_with_seed(&alice, "A1")?;
+        let a2 = node.create_identity_with_seed(&alice, "A2")?;
+
+        let mut sec_a1 = node.identity_secret(&alice, &a1.pk_fp)?;
+        let sk_a1 = ed25519_dalek::SigningKey::from_bytes(&sec_a1[..32].try_into().unwrap());
+        sec_a1.zeroize();
+
+        let body = protocol::Body {
+            subject: "回执时间戳".into(),
+            body_markdown: "确认接收时间测试".into(),
+            reply_to_id: None,
+            tags: vec![],
+            attachments: vec![],
+        };
+        let ts = 1_760_000_123;
+        let (hdr, payload) = protocol::create_mail(&a1, &sk_a1, &[a2.clone()], &body, ts, ts + 7 * 86400, "NORMAL")?;
+        node.compose(&alice, &hdr, &payload, &body, ts)?;
+        node.process_unlocked(&alice, ts + 45)?;
+
+        let details = node.recipient_status_detailed(&alice, &hdr)?;
+        assert_eq!(details, vec![(a2.pk_fp, true, false, Some(ts + 45))]);
+
+        node.set_display_preferences("dark", "xlarge")?;
+        let prefs = node.ui_preferences()?;
+        assert_eq!((prefs.theme.as_str(), prefs.font_size.as_str()), ("dark", "xlarge"));
         Ok(())
     }
 }

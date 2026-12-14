@@ -134,7 +134,7 @@ fn archives(origin: String, state: tauri::State<AppState>) -> Result<Vec<serde_j
             (Some(serde_json::from_value::<firefly_mail::protocol::Header>(value[0].clone()).map_err(|e|e.to_string())?),None)
         } else {node.inbox_metadata(session,&id,&owner).map_err(|e|e.to_string())?};
         let delivery=if let Some(h)=header.as_ref().filter(|_|sent){
-            Some(serde_json::json!({"expires":h.expires_at,"recipients":node.recipient_status(session,h).map_err(|e|e.to_string())?}))
+            Some(serde_json::json!({"expires":h.expires_at,"recipients":node.recipient_status_detailed(session,h).map_err(|e|e.to_string())?}))
         }else{None};
         let sender=if sent {Some(value[2].clone())} else if let Some(h)=&header {
             node.address(&h.sender_fp).map_err(|e|e.to_string())?.map(|v|serde_json::json!(v))
@@ -182,8 +182,12 @@ fn parse_card(text: &str) -> Result<firefly_mail::protocol::PublicIdentity,Strin
 }
 
 #[tauri::command]
-fn send_message(sender: String, kind: String, recipient: String, subject: String, text: String, attachments: Option<Vec<firefly_mail::protocol::Attachment>>, reply_to_id: Option<String>, state: tauri::State<AppState>) -> Result<(), String> {
+fn send_message(sender: String, kind: String, recipient: String, subject: String, text: String, attachments: Option<Vec<firefly_mail::protocol::Attachment>>, reply_to_id: Option<String>, ttl_days: Option<u64>, state: tauri::State<AppState>) -> Result<(), String> {
     use zeroize::Zeroize;
+    let days = ttl_days.unwrap_or(7);
+    if !matches!(days, 3 | 7 | 14) {
+        return Err("投递有效期仅支持 3 天、7 天或 14 天".into());
+    }
     let session = state.session.lock().map_err(|e|e.to_string())?;
     let session = session.as_ref().ok_or("账号已锁定")?;
     let node = state.node.lock().map_err(|e|e.to_string())?;
@@ -200,7 +204,8 @@ fn send_message(sender: String, kind: String, recipient: String, subject: String
     secret.zeroize();
     let body = firefly_mail::protocol::Body {subject,body_markdown:text,reply_to_id,tags:vec![],attachments:attachments.unwrap_or_default()};
     let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e|e.to_string())?.as_secs();
-    let (header,payload)=firefly_mail::protocol::create_mail_with_pow(&id,&signing,&recipients,&body,now,now+604800,"NORMAL",node.outbound_pow_bits().map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
+    let expires_at = now.saturating_add(days * 86400);
+    let (header,payload)=firefly_mail::protocol::create_mail_with_pow(&id,&signing,&recipients,&body,now,expires_at,"NORMAL",node.outbound_pow_bits().map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
     node.compose(session,&header,&payload,&body,now).map_err(|e|e.to_string())?;
     node.process_unlocked(session,now).map_err(|e|e.to_string())?;
     Ok(())
@@ -232,6 +237,9 @@ fn usb_receive(path: String, uuid: Option<String>, state: tauri::State<AppState>
     let core = node.node_role().map_err(|e|e.to_string())? == "CORE_NODE";
     let report = node.scan_import(path,&found,core,now).map_err(|e|e.to_string())?;
     let count=node.process_unlocked(session,now).map_err(|e|e.to_string())?;
+    if node.clock_is_trusted(now).unwrap_or(false) {
+        let _ = node.gc(now, true);
+    }
     let note=format!("从 {} 的第 {} 代接收，{report}，本账号新收 {} 封",found.config.usb_uuid,found.commit.generation,count);
     node.save_report(session,now,&note).map_err(|e|e.to_string())?;
     Ok(note)
@@ -376,7 +384,7 @@ fn main() {
         }
     }
     #[cfg(feature = "gui-acceptance")]
-    let builder = builder.invoke_handler(commands!(gui_acceptance::finish_acceptance,gui_acceptance::fixture_picker));
+    let builder = builder.invoke_handler(commands!(gui_acceptance::finish_acceptance,gui_acceptance::fixture_picker,gui_acceptance::trace_acceptance,gui_acceptance::sleep_ms));
     #[cfg(not(feature = "gui-acceptance"))]
     let builder = builder.invoke_handler(commands!());
     builder
