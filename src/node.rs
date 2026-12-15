@@ -22,6 +22,7 @@ pub struct SyncSummary {
     pub received: usize,
     pub sent: usize,
     pub expired_pruned: usize,
+    pub deferred: usize,
 }
 
 #[derive(Debug, Error)]
@@ -94,6 +95,7 @@ fn strong_argon2() -> Result<Argon2<'static>> {
     Ok(Argon2::new(Algorithm::Argon2id, Version::V0x13, params))
 }
 
+#[cfg(test)]
 fn password_key(password: &str, salt: &[u8]) -> Result<[u8; 32]> {
     let mut key = [0u8; 32];
     Argon2::default()
@@ -203,7 +205,7 @@ CREATE TRIGGER IF NOT EXISTS relay_usage_delete AFTER DELETE ON relay BEGIN UPDA
 CREATE INDEX IF NOT EXISTS relay_sender_queue ON relay(json_extract(CAST(header AS TEXT),'$.sender_fp'),json_extract(CAST(header AS TEXT),'$.recipient_type'),expires_at) WHERE completed=0;
 CREATE TABLE IF NOT EXISTS receipts(mail_id TEXT NOT NULL, receiver_fp TEXT NOT NULL, receipt BLOB NOT NULL, PRIMARY KEY(mail_id,receiver_fp));
 CREATE TABLE IF NOT EXISTS account_messages(account_id TEXT NOT NULL, mail_id TEXT NOT NULL, owner_fp TEXT NOT NULL, origin TEXT NOT NULL, content BLOB NOT NULL, PRIMARY KEY(account_id,mail_id,owner_fp,origin), FOREIGN KEY(account_id,owner_fp) REFERENCES identities(account_id,pk_fp));
-CREATE TABLE IF NOT EXISTS local_delivery(mail_id TEXT NOT NULL, receiver_fp TEXT NOT NULL, header_hash TEXT NOT NULL, expires_at INTEGER NOT NULL, confirmed_at INTEGER, state TEXT NOT NULL CHECK(state IN ('WAIT_UNLOCK','NEED_SIGN','SIGNED','EXPIRED')), PRIMARY KEY(mail_id,receiver_fp));
+CREATE TABLE IF NOT EXISTS local_delivery(mail_id TEXT NOT NULL, receiver_fp TEXT NOT NULL, header_hash TEXT NOT NULL, expires_at INTEGER NOT NULL, confirmed_at INTEGER, state TEXT NOT NULL CHECK(state IN ('WAIT_UNLOCK','NEED_SIGN','SIGNED','EXPIRED','UNDECRYPTABLE','SIGN_FAILED')), PRIMARY KEY(mail_id,receiver_fp));
 CREATE TABLE IF NOT EXISTS inbox_metadata(account_id TEXT NOT NULL, mail_id TEXT NOT NULL, owner_fp TEXT NOT NULL, origin TEXT NOT NULL DEFAULT 'INBOX',header BLOB,received INTEGER,PRIMARY KEY(account_id,mail_id,owner_fp),FOREIGN KEY(account_id,mail_id,owner_fp,origin) REFERENCES account_messages(account_id,mail_id,owner_fp,origin) ON DELETE CASCADE);
 INSERT OR IGNORE INTO inbox_metadata(account_id,mail_id,owner_fp,header,received) SELECT m.account_id,m.mail_id,m.owner_fp,r.header,d.confirmed_at FROM account_messages m LEFT JOIN relay r ON r.mail_id=m.mail_id LEFT JOIN local_delivery d ON d.mail_id=m.mail_id AND d.receiver_fp=m.owner_fp WHERE m.origin='INBOX';
 CREATE TABLE IF NOT EXISTS public_arrivals(mail_id TEXT PRIMARY KEY REFERENCES relay(mail_id) ON DELETE CASCADE,received INTEGER NOT NULL);
@@ -224,6 +226,23 @@ CREATE TABLE IF NOT EXISTS contact_verification_history(id INTEGER PRIMARY KEY A
 CREATE INDEX IF NOT EXISTS idx_contact_verify_hist ON contact_verification_history(account_id, fp, id DESC);
 CREATE TABLE IF NOT EXISTS login_attempts(username TEXT PRIMARY KEY, failed_count INTEGER NOT NULL DEFAULT 0, locked_until INTEGER NOT NULL DEFAULT 0, last_failed_at INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS account_kdf_params(account_id TEXT PRIMARY KEY REFERENCES local_accounts(account_id) ON DELETE CASCADE, m_cost INTEGER NOT NULL, t_cost INTEGER NOT NULL, p_cost INTEGER NOT NULL);")?;
+        let delivery_ddl: Option<String> = db
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='local_delivery'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if delivery_ddl.is_some_and(|sql| !sql.contains("UNDECRYPTABLE")) {
+            let tx = db.unchecked_transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE local_delivery_v2(mail_id TEXT NOT NULL, receiver_fp TEXT NOT NULL, header_hash TEXT NOT NULL, expires_at INTEGER NOT NULL, confirmed_at INTEGER, state TEXT NOT NULL CHECK(state IN ('WAIT_UNLOCK','NEED_SIGN','SIGNED','EXPIRED','UNDECRYPTABLE','SIGN_FAILED')), PRIMARY KEY(mail_id,receiver_fp));
+                 INSERT INTO local_delivery_v2 SELECT mail_id,receiver_fp,header_hash,expires_at,confirmed_at,state FROM local_delivery;
+                 DROP TABLE local_delivery;
+                 ALTER TABLE local_delivery_v2 RENAME TO local_delivery;",
+            )?;
+            tx.commit()?;
+        }
         Ok(Self { db })
     }
     pub fn create_account(
@@ -271,7 +290,16 @@ CREATE TABLE IF NOT EXISTS account_kdf_params(account_id TEXT PRIMARY KEY REFERE
     }
     pub fn unlock(&self, username: &str, password: &str) -> Result<Session> {
         let row: Option<(String,String,Vec<u8>,Vec<u8>)> = self.db.query_row("SELECT account_id,password_hash,kdf_salt,wrapped_master_key FROM local_accounts WHERE username=?1",[username],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
-        let (account_id, hash, salt, wrapped) = row.ok_or(NodeError::Authentication)?;
+        let Some((account_id, hash, salt, wrapped)) = row else {
+            if let Ok(mut dummy) = account_password_key(
+                password,
+                b"FF_DUMMY_SALT_31",
+                Some((STRONG_ARGON2_M_KIB, STRONG_ARGON2_T, STRONG_ARGON2_P)),
+            ) {
+                dummy.zeroize();
+            }
+            return Err(NodeError::Authentication);
+        };
         let parsed = PasswordHash::new(&hash).map_err(|_| NodeError::Authentication)?;
         Argon2::default()
             .verify_password(password.as_bytes(), &parsed)
@@ -531,7 +559,10 @@ impl Node {
                 |r| r.get(0),
             )
             .optional()?;
-        if matches!(prior.as_deref(), Some("NEED_SIGN" | "SIGNED" | "EXPIRED")) {
+        if matches!(
+            prior.as_deref(),
+            Some("NEED_SIGN" | "SIGNED" | "EXPIRED" | "UNDECRYPTABLE" | "SIGN_FAILED")
+        ) {
             return Ok(false);
         }
         tx.execute(
@@ -670,7 +701,6 @@ fn protocol_error(e: anyhow::Error) -> NodeError {
 impl Node {
     pub fn import_identity(&self, identity: &PublicIdentity) -> Result<()> {
         identity.validate().map_err(protocol_error)?;
-        let bytes = serde_json::to_vec(identity)?;
         let existing: Option<Vec<u8>> = self
             .db
             .query_row(
@@ -679,13 +709,28 @@ impl Node {
                 |r| r.get(0),
             )
             .optional()?;
-        if let Some(old) = existing {
-            let old: PublicIdentity = serde_json::from_slice(&old)?;
+        if let Some(old_raw) = existing {
+            let old: PublicIdentity = serde_json::from_slice(&old_raw)?;
             if old.ed25519_pk != identity.ed25519_pk || old.x25519_pk != identity.x25519_pk {
                 return Err(NodeError::Invalid("conflicting public key".into()));
             }
+            if !old.nickname.trim().is_empty() || identity.nickname.trim().is_empty() {
+                return Ok(());
+            }
+            let is_local: bool = self.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM identities WHERE pk_fp=?1)",
+                [&identity.pk_fp],
+                |r| r.get(0),
+            )?;
+            if is_local {
+                return Ok(());
+            }
         }
-        self.db.execute("INSERT INTO public_keys VALUES(?1,?2) ON CONFLICT(pk_fp) DO UPDATE SET public_json=excluded.public_json",params![identity.pk_fp,bytes])?;
+        let bytes = serde_json::to_vec(identity)?;
+        self.db.execute(
+            "INSERT INTO public_keys VALUES(?1,?2) ON CONFLICT(pk_fp) DO UPDATE SET public_json=excluded.public_json",
+            params![identity.pk_fp, bytes],
+        )?;
         Ok(())
     }
     fn public_identity(&self, fp: &str) -> Result<PublicIdentity> {
@@ -738,15 +783,75 @@ impl Node {
         }
         Ok(())
     }
-    pub fn ingest(&self, header: &Header, payload: Option<&[u8]>, now: u64) -> Result<bool> {
-        self.admit(header, payload, now, &AdmissionPolicy::load(&self.db)?, 0, None)
+    fn last_trusted_clock(&self) -> Result<Option<u64>> {
+        let raw: Option<String> = self
+            .db
+            .query_row(
+                "SELECT value FROM desktop_settings WHERE key='last_trusted_clock'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(raw.and_then(|v| v.parse::<u64>().ok()))
     }
-    fn admit(&self, header: &Header, payload: Option<&[u8]>, now: u64, policy: &AdmissionPolicy, batch_count: u32, batch: Option<(&str, usize)>) -> Result<bool> {
-        if policy.banned.contains(&header.sender_fp) { return Err(NodeError::Denied("黑名单")); }
-        if !protocol::meets_pow(header, policy.pow_bits).map_err(protocol_error)? { return Err(NodeError::Denied("PoW 门槛")); }
+
+    fn admission_clock_ceiling(&self, now: u64) -> Result<u64> {
+        const MIN_PLAUSIBLE_EPOCH: u64 = 1_700_000_000;
+        const MAX_BACKWARD_SKEW: u64 = 3600;
+        const MAX_FORWARD_JUMP: u64 = 365 * 86400;
+        let prev = self.last_trusted_clock()?;
+        if now >= MIN_PLAUSIBLE_EPOCH {
+            if let Some(last) = prev {
+                if now.saturating_add(MAX_BACKWARD_SKEW) < last
+                    || now > last.saturating_add(MAX_FORWARD_JUMP)
+                {
+                    return Ok(last);
+                }
+            }
+            Ok(now)
+        } else {
+            Ok(prev.unwrap_or(now))
+        }
+    }
+
+    fn effective_expiry_now(&self, now: u64) -> Result<u64> {
+        const MAX_FORWARD_JUMP: u64 = 365 * 86400;
+        if let Some(last) = self.last_trusted_clock()? {
+            if now > last.saturating_add(MAX_FORWARD_JUMP) {
+                return Ok(last);
+            }
+        }
+        Ok(now)
+    }
+
+    pub fn ingest(&self, header: &Header, payload: Option<&[u8]>, now: u64) -> Result<bool> {
+        self.admit(header, payload, now, &AdmissionPolicy::load(&self.db)?, 0, 0, None)
+    }
+
+    fn admit(
+        &self,
+        header: &Header,
+        payload: Option<&[u8]>,
+        now: u64,
+        policy: &AdmissionPolicy,
+        batch_count: u32,
+        global_untrusted_batch_count: u32,
+        batch: Option<(&str, usize)>,
+    ) -> Result<bool> {
+        if policy.banned.contains(&header.sender_fp) {
+            return Err(NodeError::Denied("黑名单"));
+        }
+        if !protocol::meets_pow(header, policy.pow_bits).map_err(protocol_error)? {
+            return Err(NodeError::Denied("PoW 门槛"));
+        }
         let sender = self.public_identity(&header.sender_fp)?;
         protocol::verify_header(header, &sender).map_err(protocol_error)?;
-        if now > header.expires_at.saturating_add(43200) {
+        let ceiling = self.admission_clock_ceiling(now)?;
+        if header.created_at > ceiling.saturating_add(protocol::MAX_FUTURE_SKEW_SECS) {
+            return Err(NodeError::Denied("未来时间戳"));
+        }
+        let expiry_now = self.effective_expiry_now(now)?;
+        if expiry_now > header.expires_at.saturating_add(protocol::EXPIRY_GRACE_SECS) {
             return Err(NodeError::Invalid("expired mail".into()));
         }
         if let Some(p) = payload {
@@ -754,6 +859,7 @@ impl Node {
         }
         let bytes = serde_json::to_vec(header)?;
         let tx = self.db.unchecked_transaction()?;
+        let trusted_sender = policy::is_trusted_sender(&tx, &header.sender_fp)?;
         let previous: Option<(Vec<u8>, bool, bool)> = tx
             .query_row(
                 "SELECT header,completed,payload IS NULL FROM relay WHERE mail_id=?1",
@@ -769,7 +875,7 @@ impl Node {
             if !completed {
                 if missing {
                     if let Some(p) = payload {
-                        policy.check_space(&tx, p.len())?;
+                        policy.check_or_evict_space(&tx, p.len(), trusted_sender)?;
                         tx.execute(
                             "UPDATE relay SET payload=COALESCE(payload,?2) WHERE mail_id=?1",
                             params![header.mail_id, p],
@@ -783,28 +889,100 @@ impl Node {
         }
         // Count new admissions for this physical batch across retries and restarts.
         let count = if let Some((commit, index)) = batch {
-            tx.query_row("SELECT admitted FROM admission_batches WHERE commit_id=?1 AND batch_no=?2 AND sender=?3",
-                         params![commit, index, header.sender_fp], |r|r.get(0)).optional()?.unwrap_or(0)
-        } else { batch_count };
-        policy.check_new(&tx, header, now, count)?;
-        policy.check_space(&tx, bytes.len() + payload.map_or(0, <[u8]>::len))?;
+            tx.query_row(
+                "SELECT admitted FROM admission_batches WHERE commit_id=?1 AND batch_no=?2 AND sender=?3",
+                params![commit, index, header.sender_fp],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0)
+        } else {
+            batch_count
+        };
+        let global_count = if let Some((commit, index)) = batch {
+            if !trusted_sender {
+                tx.query_row(
+                    "SELECT admitted FROM admission_batches WHERE commit_id=?1 AND batch_no=?2 AND sender='__UNTRUSTED_BATCH__'",
+                    params![commit, index],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or(0)
+            } else {
+                0
+            }
+        } else {
+            global_untrusted_batch_count
+        };
+        policy.check_new(&tx, header, expiry_now, count, global_count, trusted_sender)?;
+        policy.check_or_evict_space(
+            &tx,
+            bytes.len() + payload.map_or(0, <[u8]>::len),
+            trusted_sender,
+        )?;
         tx.execute(
             "INSERT INTO relay(mail_id,header,payload,expires_at) VALUES(?1,?2,?3,?4)",
             params![header.mail_id, bytes, payload, header.expires_at],
         )?;
-        if header.recipient_type=="PUBLIC" {
-            tx.execute("INSERT INTO public_arrivals VALUES(?1,?2)",params![header.mail_id,now])?;
+        if header.recipient_type == "PUBLIC" {
+            tx.execute(
+                "INSERT INTO public_arrivals VALUES(?1,?2)",
+                params![header.mail_id, now],
+            )?;
         }
         if let Some((commit, index)) = batch {
-            tx.execute("INSERT INTO admission_batches VALUES(?1,?2,?3,1,?4)
+            let deadline = header.expires_at.saturating_add(protocol::EXPIRY_GRACE_SECS);
+            tx.execute(
+                "INSERT INTO admission_batches VALUES(?1,?2,?3,1,?4)
                 ON CONFLICT(commit_id,batch_no,sender) DO UPDATE SET admitted=admitted+1,deadline=MAX(deadline,excluded.deadline)",
-                params![commit,index,header.sender_fp,header.expires_at.saturating_add(43200)])?;
+                params![commit, index, header.sender_fp, deadline],
+            )?;
+            if !trusted_sender {
+                tx.execute(
+                    "INSERT INTO admission_batches VALUES(?1,?2,'__UNTRUSTED_BATCH__',1,?3)
+                    ON CONFLICT(commit_id,batch_no,sender) DO UPDATE SET admitted=admitted+1,deadline=MAX(deadline,excluded.deadline)",
+                    params![commit, index, deadline],
+                )?;
+            }
         }
         Self::queue_local_delivery(&tx, header)?;
         tx.commit()?;
         Ok(true)
     }
+
+    fn try_process_one_delivery(
+        &self,
+        session: &Session,
+        now: u64,
+        id: &str,
+        fp: &str,
+        header: &Header,
+        payload: &[u8],
+    ) -> Result<bool> {
+        let sender = self.public_identity(&header.sender_fp)?;
+        let receiver = self.public_identity(fp)?;
+        let mut secret = zeroize::Zeroizing::new(self.identity_secret(session, fp)?);
+        if secret.len() != 64 {
+            return Err(NodeError::Crypto);
+        }
+        let key: [u8; 32] = secret[32..].try_into().unwrap();
+        secret.zeroize();
+        let body = protocol::open_mail(header, payload, &sender, Some((&receiver, &key)))
+            .map_err(protocol_error)?;
+        let data = serde_json::to_vec(&body)?;
+        self.persist_delivery(
+            session,
+            id,
+            fp,
+            &protocol::header_hash(header).map_err(protocol_error)?,
+            header.expires_at as i64,
+            now as i64,
+            &data,
+        )
+    }
+
     /// Decrypt each applicable message and commit the archive before attempting a signature.
+    /// Individual malformed or undecryptable messages are quarantined (`UNDECRYPTABLE`) without blocking others.
     pub fn process_unlocked(&self, session: &Session, now: u64) -> Result<usize> {
         {
             let mut pending = self.db.prepare(
@@ -817,8 +995,12 @@ impl Node {
             if !headers.is_empty() {
                 let tx = self.db.unchecked_transaction()?;
                 for raw in headers {
-                    let h: Header = serde_json::from_slice(&raw)?;
-                    let hash = protocol::header_hash(&h).map_err(protocol_error)?;
+                    let Ok(h) = serde_json::from_slice::<Header>(&raw) else {
+                        continue;
+                    };
+                    let Ok(hash) = protocol::header_hash(&h) else {
+                        continue;
+                    };
                     for fp in &h.recipient_fps {
                         tx.execute(
                             "INSERT OR IGNORE INTO local_delivery(mail_id,receiver_fp,header_hash,expires_at,state) SELECT ?1,pk_fp,?2,?3,'WAIT_UNLOCK' FROM identities WHERE account_id=?4 AND pk_fp=?5 AND active=1",
@@ -829,7 +1011,9 @@ impl Node {
                 tx.commit()?;
             }
         }
-        let mut stmt=self.db.prepare("SELECT d.mail_id,d.receiver_fp,r.header,r.payload FROM local_delivery d JOIN identities i ON i.pk_fp=d.receiver_fp JOIN relay r ON r.mail_id=d.mail_id WHERE i.account_id=?1 AND i.active=1 AND d.state='WAIT_UNLOCK' AND r.payload IS NOT NULL")?;
+        let mut stmt = self.db.prepare(
+            "SELECT d.mail_id,d.receiver_fp,r.header,r.payload FROM local_delivery d JOIN identities i ON i.pk_fp=d.receiver_fp JOIN relay r ON r.mail_id=d.mail_id WHERE i.account_id=?1 AND i.active=1 AND d.state='WAIT_UNLOCK' AND r.payload IS NOT NULL",
+        )?;
         let rows = stmt
             .query_map([&session.account_id], |r| {
                 Ok((
@@ -843,39 +1027,81 @@ impl Node {
         drop(stmt);
         let mut count = 0;
         for (id, fp, raw, payload) in rows {
-            let header: Header = serde_json::from_slice(&raw)?;
-            if now > header.expires_at.saturating_add(43200) {
+            let header: Header = match serde_json::from_slice(&raw) {
+                Ok(h) => h,
+                Err(e) => {
+                    let _ = self.db.execute(
+                        "UPDATE local_delivery SET state='UNDECRYPTABLE' WHERE mail_id=?1 AND receiver_fp=?2 AND state='WAIT_UNLOCK'",
+                        params![id, fp],
+                    );
+                    let _ = self.save_report(
+                        session,
+                        now,
+                        &format!("隔离损坏信头邮件 {}：{e}", &id[..id.len().min(12)]),
+                    );
+                    continue;
+                }
+            };
+            if now > header.expires_at.saturating_add(protocol::EXPIRY_GRACE_SECS) {
                 continue;
             }
-            let sender = self.public_identity(&header.sender_fp)?;
-            let receiver = self.public_identity(&fp)?;
-            let mut secret = self.identity_secret(session, &fp)?;
-            if secret.len() != 64 {
-                secret.zeroize();
-                return Err(NodeError::Crypto);
-            }
-            let key: [u8; 32] = secret[32..].try_into().unwrap();
-            secret.zeroize();
-            let body = protocol::open_mail(&header, &payload, &sender, Some((&receiver, &key)))
-                .map_err(protocol_error)?;
-            let data = serde_json::to_vec(&body)?;
-            if self.persist_delivery(
-                session,
-                &id,
-                &fp,
-                &protocol::header_hash(&header).map_err(protocol_error)?,
-                header.expires_at as i64,
-                now as i64,
-                &data,
-            )? {
-                count += 1;
+            match self.try_process_one_delivery(session, now, &id, &fp, &header, &payload) {
+                Ok(true) => count += 1,
+                Ok(false) => {}
+                Err(e) => {
+                    let _ = self.db.execute(
+                        "UPDATE local_delivery SET state='UNDECRYPTABLE' WHERE mail_id=?1 AND receiver_fp=?2 AND state='WAIT_UNLOCK'",
+                        params![id, fp],
+                    );
+                    let _ = self.save_report(
+                        session,
+                        now,
+                        &format!("隔离无法解密邮件 {}：{e}", &id[..id.len().min(12)]),
+                    );
+                }
             }
         }
-        self.sign_pending(session)?;
+        let _ = self.sign_pending(session);
         Ok(count)
     }
+
+    fn try_sign_one(
+        &self,
+        session: &Session,
+        id: &str,
+        fp: &str,
+        time: u64,
+        raw: &[u8],
+    ) -> Result<()> {
+        let h: Header = serde_json::from_slice(raw)?;
+        let sender = self.public_identity(&h.sender_fp)?;
+        let receiver = self.public_identity(fp)?;
+        let mut secret = zeroize::Zeroizing::new(self.identity_secret(session, fp)?);
+        if secret.len() != 64 {
+            return Err(NodeError::Crypto);
+        }
+        let signing = ed25519_dalek::SigningKey::from_bytes(&secret[..32].try_into().unwrap());
+        secret.zeroize();
+        let receipt = protocol::issue_receipt(&h, &sender, &receiver, &signing, time)
+            .map_err(protocol_error)?;
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute(
+            "INSERT OR IGNORE INTO receipts VALUES(?1,?2,?3)",
+            params![id, fp, serde_json::to_vec(&receipt)?],
+        )?;
+        tx.execute(
+            "UPDATE local_delivery SET state='SIGNED' WHERE mail_id=?1 AND receiver_fp=?2 AND state='NEED_SIGN'",
+            params![id, fp],
+        )?;
+        tx.commit()?;
+        self.ingest_receipt(&receipt)?;
+        Ok(())
+    }
+
     pub fn sign_pending(&self, session: &Session) -> Result<usize> {
-        let mut stmt=self.db.prepare("SELECT d.mail_id,d.receiver_fp,d.confirmed_at,r.header FROM local_delivery d JOIN identities i ON i.pk_fp=d.receiver_fp JOIN relay r ON r.mail_id=d.mail_id WHERE i.account_id=?1 AND d.state='NEED_SIGN'")?;
+        let mut stmt = self.db.prepare(
+            "SELECT d.mail_id,d.receiver_fp,d.confirmed_at,r.header FROM local_delivery d JOIN identities i ON i.pk_fp=d.receiver_fp JOIN relay r ON r.mail_id=d.mail_id WHERE i.account_id=?1 AND i.active=1 AND d.state='NEED_SIGN'",
+        )?;
         let rows = stmt
             .query_map([&session.account_id], |r| {
                 Ok((
@@ -889,27 +1115,20 @@ impl Node {
         drop(stmt);
         let mut count = 0;
         for (id, fp, time, raw) in rows {
-            let h: Header = serde_json::from_slice(&raw)?;
-            let sender = self.public_identity(&h.sender_fp)?;
-            let receiver = self.public_identity(&fp)?;
-            let mut secret = self.identity_secret(session, &fp)?;
-            if secret.len() != 64 {
-                secret.zeroize();
-                return Err(NodeError::Crypto);
+            match self.try_sign_one(session, &id, &fp, time, &raw) {
+                Ok(()) => count += 1,
+                Err(e) => {
+                    let _ = self.db.execute(
+                        "UPDATE local_delivery SET state='SIGN_FAILED' WHERE mail_id=?1 AND receiver_fp=?2 AND state='NEED_SIGN'",
+                        params![id, fp],
+                    );
+                    let _ = self.save_report(
+                        session,
+                        time,
+                        &format!("隔离签收失败邮件 {}：{e}", &id[..id.len().min(12)]),
+                    );
+                }
             }
-            let signing = ed25519_dalek::SigningKey::from_bytes(&secret[..32].try_into().unwrap());
-            secret.zeroize();
-            let receipt = protocol::issue_receipt(&h, &sender, &receiver, &signing, time)
-                .map_err(protocol_error)?;
-            let tx = self.db.unchecked_transaction()?;
-            tx.execute(
-                "INSERT OR IGNORE INTO receipts VALUES(?1,?2,?3)",
-                params![id, fp, serde_json::to_vec(&receipt)?],
-            )?;
-            tx.execute("UPDATE local_delivery SET state='SIGNED' WHERE mail_id=?1 AND receiver_fp=?2 AND state='NEED_SIGN'",params![id,fp])?;
-            tx.commit()?;
-            self.ingest_receipt(&receipt)?;
-            count += 1;
         }
         Ok(count)
     }
@@ -1022,10 +1241,14 @@ impl Node {
     ) -> Result<()> {
         let sender = self.public_identity(&header.sender_fp)?;
         protocol::verify_header(header, &sender).map_err(protocol_error)?;
-        protocol::verify_payload(header, payload).map_err(protocol_error)?;
-        if now > header.expires_at.saturating_add(43200) {
+        let ceiling = self.admission_clock_ceiling(now)?.min(now);
+        if header.created_at > ceiling.saturating_add(protocol::MAX_FUTURE_SKEW_SECS) {
+            return Err(NodeError::Denied("未来时间戳"));
+        }
+        if now > header.expires_at.saturating_add(protocol::EXPIRY_GRACE_SECS) {
             return Err(NodeError::Invalid("expired mail".into()));
         }
+        protocol::verify_payload(header, payload).map_err(protocol_error)?;
         let owned: bool = self.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM identities WHERE account_id=?1 AND pk_fp=?2 AND active=1)",
             params![session.account_id, header.sender_fp],
@@ -1040,8 +1263,8 @@ impl Node {
         let policy = AdmissionPolicy::load(&tx)?;
         if policy.banned.contains(&header.sender_fp) { return Err(NodeError::Denied("黑名单")); }
         if !protocol::meets_pow(header, policy.pow_bits).map_err(protocol_error)? { return Err(NodeError::Denied("PoW 门槛")); }
-        policy.check_new(&tx, header, now, 0)?;
-        policy.check_space(&tx, serde_json::to_vec(header)?.len() + payload.len())?;
+        policy.check_new(&tx, header, now, 0, 0, true)?;
+        policy.check_or_evict_space(&tx, serde_json::to_vec(header)?.len() + payload.len(), true)?;
         tx.execute(
             "INSERT INTO relay(mail_id,header,payload,expires_at) VALUES(?1,?2,?3,?4)",
             params![
@@ -1208,37 +1431,96 @@ impl Node {
     fn import_records(&self, snap: &Snapshot, core: bool, now: u64, commit: Option<&str>) -> Result<ImportReport> {
         let policy = AdmissionPolicy::load(&self.db)?;
         let mut report = ImportReport::default();
-        for value in &snap.users {
-            let id: PublicIdentity = serde_json::from_value(value.clone())?;
-            self.import_identity(&id)?;
-        }
-        for (index, batch) in snap.index.chunks(crate::scan_session::Budget::default().lines).enumerate() {
-          let mut per_sender = std::collections::HashMap::new();
-          for value in batch {
-            let h: Header = serde_json::from_value(
-                value
-                    .get("header")
-                    .ok_or_else(|| NodeError::Invalid("missing header".into()))?
-                    .clone(),
-            )?;
-            let local:bool=self.db.query_row("SELECT EXISTS(SELECT 1 FROM identities WHERE active=1 AND pk_fp IN (SELECT value FROM json_each(?1)))",[serde_json::to_string(&h.recipient_fps)?],|r|r.get(0))?;
-            let payload = if core || local || h.recipient_type == "PUBLIC" {
-                snap.payloads.get(&h.mail_id).map(Vec::as_slice)
-            } else {
-                None
-            };
-            let count = per_sender.entry(h.sender_fp.clone()).or_insert(0);
-            match self.admit(&h, payload, now, &policy, *count, commit.map(|id| (id,index))) {
-                Ok(true) => { *count += 1; report.accepted += 1; }
-                Ok(false) => report.existing += 1,
-                Err(NodeError::Denied(reason)) => *report.rejected.entry(reason).or_default() += 1,
-                Err(NodeError::Invalid(_) | NodeError::Database(rusqlite::Error::QueryReturnedNoRows)) => *report.rejected.entry("信封校验").or_default() += 1,
-                Err(error) => return Err(error),
+        let mut referenced_fps = std::collections::BTreeSet::new();
+        for value in &snap.index {
+            if let Some(h_val) = value.get("header") {
+                if let Ok(h) = serde_json::from_value::<Header>(h_val.clone()) {
+                    referenced_fps.insert(h.sender_fp);
+                    referenced_fps.extend(h.recipient_fps);
+                }
             }
-          }
         }
         for value in &snap.receipts {
-            let r: Receipt = serde_json::from_value(value.clone())?;
+            if let Ok(r) = serde_json::from_value::<Receipt>(value.clone()) {
+                referenced_fps.insert(r.receiver_fp);
+            }
+        }
+        for value in &snap.users {
+            let Ok(id) = serde_json::from_value::<PublicIdentity>(value.clone()) else {
+                continue;
+            };
+            if !referenced_fps.contains(&id.pk_fp) || policy.banned.contains(&id.pk_fp) {
+                continue;
+            }
+            let _ = self.import_identity(&id);
+        }
+        for (index, batch) in snap.index.chunks(crate::scan_session::Budget::default().lines).enumerate() {
+            let mut trusted_rows: Vec<Header> = Vec::new();
+            let mut untrusted_rows: Vec<Header> = Vec::new();
+            for value in batch {
+                let Some(h_val) = value.get("header") else {
+                    *report.rejected.entry("信封校验").or_default() += 1;
+                    continue;
+                };
+                let Ok(h) = serde_json::from_value::<Header>(h_val.clone()) else {
+                    *report.rejected.entry("信封校验").or_default() += 1;
+                    continue;
+                };
+                if policy::is_trusted_sender(&self.db, &h.sender_fp).unwrap_or(false) {
+                    trusted_rows.push(h);
+                } else {
+                    untrusted_rows.push(h);
+                }
+            }
+            let mut per_sender = std::collections::HashMap::new();
+            let mut global_untrusted: u32 = 0;
+            for (is_trusted_group, h) in trusted_rows
+                .into_iter()
+                .map(|h| (true, h))
+                .chain(untrusted_rows.into_iter().map(|h| (false, h)))
+            {
+                let local: bool = self.db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM identities WHERE active=1 AND pk_fp IN (SELECT value FROM json_each(?1)))",
+                    [serde_json::to_string(&h.recipient_fps)?],
+                    |r| r.get(0),
+                )?;
+                let payload = if core || local || h.recipient_type == "PUBLIC" {
+                    snap.payloads.get(&h.mail_id).map(Vec::as_slice)
+                } else {
+                    None
+                };
+                let count = per_sender.entry(h.sender_fp.clone()).or_insert(0);
+                match self.admit(
+                    &h,
+                    payload,
+                    now,
+                    &policy,
+                    *count,
+                    global_untrusted,
+                    commit.map(|id| (id, index)),
+                ) {
+                    Ok(true) => {
+                        *count += 1;
+                        if !is_trusted_group {
+                            global_untrusted = global_untrusted.saturating_add(1);
+                        }
+                        report.accepted += 1;
+                    }
+                    Ok(false) => report.existing += 1,
+                    Err(NodeError::Denied(reason)) => *report.rejected.entry(reason).or_default() += 1,
+                    Err(
+                        NodeError::Invalid(_)
+                        | NodeError::Json(_)
+                        | NodeError::Database(rusqlite::Error::QueryReturnedNoRows),
+                    ) => *report.rejected.entry("信封校验").or_default() += 1,
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        for value in &snap.receipts {
+            let Ok(r) = serde_json::from_value::<Receipt>(value.clone()) else {
+                continue;
+            };
             if self.ingest_receipt(&r).is_err() {
                 use sha2::{Digest, Sha256};
                 let bytes = serde_json::to_vec(&r)?;
@@ -1426,75 +1708,468 @@ impl Node {
         on_progress(35, "扫描并导入 U 盘邮件与回执…");
         let admission = self.scan_import(path, &old, core, now)?;
         on_progress(55, "解密本账号新邮件并生成回执…");
-        let count = self.process_unlocked(session, now)?;
+        let count = match self.process_unlocked(session, now) {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = self.save_report(
+                    session,
+                    now,
+                    &format!("解封待收队列时发生局部异常：{e}"),
+                );
+                0
+            }
+        };
         let clock_trusted = self.clock_is_trusted(now)?;
         if clock_trusted {
             self.gc(now, true)?;
         }
-        on_progress(72, "合并待发邮件并清理已签收/过期负载…");
-        let delta = self.export_set(&old.config.bound_mail_fps, old.config.usb_type == "CORE_NODE", now)?;
-        let mut merged = media::merge(&old.snapshot, &delta)?;
-        let identities: std::collections::BTreeMap<String, PublicIdentity> = merged.users.iter()
-            .map(|value| serde_json::from_value::<PublicIdentity>(value.clone()))
-            .collect::<std::result::Result<Vec<_>, _>>()?
-            .into_iter().map(|identity| (identity.pk_fp.clone(), identity)).collect();
-        let receipts: Vec<Receipt> = merged.receipts.iter()
-            .map(|value| serde_json::from_value(value.clone()))
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+        on_progress(72, "合并待发邮件并按容量预算筛选/清理…");
+        let policy = AdmissionPolicy::load(&self.db)?;
+        let free_bytes = media::available_space(path)
+            .unwrap_or_else(|_| policy.usb_payload_bytes.saturating_mul(2));
+        let disk_budget = if free_bytes >= 16 * 1024 * 1024 {
+            free_bytes - 16 * 1024 * 1024
+        } else {
+            free_bytes.saturating_sub(4 * 1024 * 1024)
+        };
+        let effective_budget = policy
+            .usb_payload_bytes
+            .min(media::MAX_SNAPSHOT_PAYLOAD_BYTES)
+            .min(disk_budget);
+        let usb_is_core = old.config.usb_type == "CORE_NODE";
+
+        let mut merged = old.snapshot.clone();
+        let mut existing_user_fps = std::collections::BTreeSet::new();
+        let mut identities: std::collections::BTreeMap<String, PublicIdentity> =
+            std::collections::BTreeMap::new();
+        for value in &merged.users {
+            if let Ok(u) = serde_json::from_value::<PublicIdentity>(value.clone()) {
+                existing_user_fps.insert(u.pk_fp.clone());
+                identities.insert(u.pk_fp.clone(), u);
+            }
+        }
+
+        let mut receipt_keys: std::collections::BTreeSet<(String, String)> =
+            std::collections::BTreeSet::new();
+        for value in &merged.receipts {
+            if let Ok(r) = serde_json::from_value::<Receipt>(value.clone()) {
+                receipt_keys.insert((r.target_mail_id.clone(), r.receiver_fp.clone()));
+            }
+        }
+
+        // Load eligible relay metadata (without loading unselected payload BLOBs into RAM).
+        struct RelayEntry {
+            header: Header,
+            completed: bool,
+            payload_size: Option<u64>,
+        }
+        let mut relay_entries: Vec<RelayEntry> = Vec::new();
+        let mut relay_by_id: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        {
+            let mut stmt = self.db.prepare(
+                "SELECT header, completed, length(payload) FROM relay WHERE expires_at + 43200 >= ?1",
+            )?;
+            let rows = stmt.query_map([now], |r| {
+                Ok((
+                    r.get::<_, Vec<u8>>(0)?,
+                    r.get::<_, bool>(1)?,
+                    r.get::<_, Option<u64>>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (raw, completed, payload_size) = row?;
+                let Ok(h) = serde_json::from_slice::<Header>(&raw) else {
+                    continue;
+                };
+                let eligible = usb_is_core
+                    || h.recipient_type == "PUBLIC"
+                    || old.config.bound_mail_fps.contains(&h.sender_fp)
+                    || h.recipient_fps
+                        .iter()
+                        .any(|fp| old.config.bound_mail_fps.contains(fp));
+                if !eligible {
+                    continue;
+                }
+                if clock_trusted && media::is_invalid_timestamp_header(&h, now) {
+                    continue;
+                }
+                let idx = relay_entries.len();
+                relay_by_id.insert(h.mail_id.clone(), idx);
+                relay_entries.push(RelayEntry {
+                    header: h,
+                    completed,
+                    payload_size,
+                });
+            }
+        }
+
+        // Gather all relevant mail_ids (on old USB or eligible in local relay) and attach any known receipts.
+        let mut relevant_ids: std::collections::BTreeSet<String> =
+            relay_by_id.keys().cloned().collect();
+        for row in &merged.index {
+            if let Some(id) = row
+                .get("header")
+                .and_then(|h| h.get("mail_id"))
+                .and_then(|v| v.as_str())
+            {
+                relevant_ids.insert(id.to_owned());
+            }
+        }
+        {
+            let mut q = self
+                .db
+                .prepare("SELECT receipt FROM receipts WHERE mail_id=?1")?;
+            for id in &relevant_ids {
+                for r in q.query_map([id], |r| r.get::<_, Vec<u8>>(0))? {
+                    let raw = r?;
+                    if let Ok(rec) = serde_json::from_slice::<Receipt>(&raw) {
+                        if receipt_keys.insert((rec.target_mail_id.clone(), rec.receiver_fp.clone()))
+                        {
+                            merged.receipts.push(serde_json::to_value(&rec)?);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Ensure identities map contains all fps needed to check receipt quorums.
+        let mut needed_fps = std::collections::BTreeSet::new();
+        for row in &merged.index {
+            if let Ok(h) = serde_json::from_value::<Header>(row["header"].clone()) {
+                needed_fps.insert(h.sender_fp);
+                needed_fps.extend(h.recipient_fps);
+            }
+        }
+        for entry in &relay_entries {
+            needed_fps.insert(entry.header.sender_fp.clone());
+            needed_fps.extend(entry.header.recipient_fps.iter().cloned());
+        }
+        for fp in &needed_fps {
+            if !identities.contains_key(fp) {
+                if let Ok(id) = self.public_identity(fp) {
+                    identities.insert(fp.clone(), id);
+                }
+            }
+        }
+
+        let receipts: Vec<Receipt> = merged
+            .receipts
+            .iter()
+            .filter_map(|v| serde_json::from_value(v.clone()).ok())
+            .collect();
+
+        // Add completed/evidence-only relay rows not yet in merged.index.
+        let mut index_by_id: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        for (idx, row) in merged.index.iter().enumerate() {
+            if let Some(id) = row
+                .get("header")
+                .and_then(|h| h.get("mail_id"))
+                .and_then(|v| v.as_str())
+            {
+                index_by_id.insert(id.to_owned(), idx);
+            }
+        }
+        for entry in &relay_entries {
+            if (entry.completed || entry.payload_size.is_none())
+                && !index_by_id.contains_key(&entry.header.mail_id)
+            {
+                let idx = merged.index.len();
+                index_by_id.insert(entry.header.mail_id.clone(), idx);
+                merged.index.push(serde_json::json!({
+                    "role": "EVIDENCE",
+                    "header": entry.header,
+                }));
+            }
+        }
+
+        // Promote CARRY -> EVIDENCE whenever all recipients have verified receipts.
         for row in &mut merged.index {
-            let header: Header = serde_json::from_value(row["header"].clone())?;
+            let Ok(header) = serde_json::from_value::<Header>(row["header"].clone()) else {
+                continue;
+            };
             if header.recipient_type != "DIRECT" || header.recipient_fps.is_empty() {
                 continue;
             }
-            let Some(sender) = identities.get(&header.sender_fp) else { continue };
+            let Some(sender) = identities.get(&header.sender_fp) else {
+                continue;
+            };
             let all_received = header.recipient_fps.iter().all(|fp| {
-                identities.get(fp).is_some_and(|receiver| receipts.iter().any(|receipt| {
-                    receipt.target_mail_id == header.mail_id && receipt.receiver_fp == *fp
-                        && protocol::verify_receipt(receipt, &header, sender, receiver).is_ok()
-                }))
+                identities.get(fp).is_some_and(|receiver| {
+                    receipts.iter().any(|receipt| {
+                        receipt.target_mail_id == header.mail_id
+                            && receipt.receiver_fp == *fp
+                            && protocol::verify_receipt(receipt, &header, sender, receiver).is_ok()
+                    })
+                })
             });
             if all_received {
                 row["role"] = serde_json::json!("EVIDENCE");
                 merged.payloads.remove(&header.mail_id);
             }
         }
+
+        // Prune expired and invalid-timestamp entries when the local clock is trusted.
         let mut expired_pruned = 0usize;
         if clock_trusted {
             merged.index.retain(|row| {
-                let expired = serde_json::from_value::<Header>(row["header"].clone())
+                let drop_item = serde_json::from_value::<Header>(row["header"].clone())
                     .ok()
-                    .is_some_and(|h| now > h.expires_at.saturating_add(43200));
-                if expired {
-                    if let Some(id) = row.get("header").and_then(|h| h.get("mail_id")).and_then(|v| v.as_str()) {
+                    .is_some_and(|h| {
+                        now > h.expires_at.saturating_add(protocol::EXPIRY_GRACE_SECS)
+                            || media::is_invalid_timestamp_header(&h, now)
+                    });
+                if drop_item {
+                    if let Some(id) = row
+                        .get("header")
+                        .and_then(|h| h.get("mail_id"))
+                        .and_then(|v| v.as_str())
+                    {
                         merged.payloads.remove(id);
                     }
                     expired_pruned += 1;
                 }
-                !expired
+                !drop_item
             });
             merged.receipts.retain(|row| {
                 serde_json::from_value::<Receipt>(row.clone())
                     .ok()
-                    .is_none_or(|r| now <= r.expires_at.saturating_add(43200))
+                    .is_none_or(|r| {
+                        now <= r.expires_at.saturating_add(protocol::EXPIRY_GRACE_SECS)
+                            && !media::is_invalid_timestamp_receipt(&r, now)
+                    })
             });
-            let mut active_fps = std::collections::BTreeSet::new();
-            for row in &merged.index {
+        }
+
+        // Rebuild index_by_id after pruning.
+        index_by_id.clear();
+        for (idx, row) in merged.index.iter().enumerate() {
+            if let Some(id) = row
+                .get("header")
+                .and_then(|h| h.get("mail_id"))
+                .and_then(|v| v.as_str())
+            {
+                index_by_id.insert(id.to_owned(), idx);
+            }
+        }
+
+        // Collect all CARRY candidates (remaining on USB + eligible uncompleted relay entries).
+        struct CarryCandidate {
+            header: Header,
+            size: u64,
+            from_relay: bool,
+            tier: u8,
+        }
+        let active_local: std::collections::HashSet<String> = {
+            let mut s = self.db.prepare("SELECT pk_fp FROM identities WHERE active=1")?;
+            let out = s
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<std::result::Result<std::collections::HashSet<_>, _>>()?;
+            out
+        };
+        let verified_contacts: std::collections::HashSet<String> = {
+            let mut s = self
+                .db
+                .prepare("SELECT DISTINCT fp FROM desktop_contacts WHERE verified=1")?;
+            let out = s
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<std::result::Result<std::collections::HashSet<_>, _>>()?;
+            out
+        };
+        let known_contacts: std::collections::HashSet<String> = {
+            let mut s = self
+                .db
+                .prepare("SELECT DISTINCT fp FROM desktop_contacts")?;
+            let out = s
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<std::result::Result<std::collections::HashSet<_>, _>>()?;
+            out
+        };
+        let bound_fps: std::collections::HashSet<String> =
+            old.config.bound_mail_fps.iter().cloned().collect();
+        let score_tier = |h: &Header| -> u8 {
+            if active_local.contains(&h.sender_fp)
+                || h.recipient_fps.iter().any(|fp| active_local.contains(fp))
+                || bound_fps.contains(&h.sender_fp)
+                || h.recipient_fps.iter().any(|fp| bound_fps.contains(fp))
+            {
+                3
+            } else if verified_contacts.contains(&h.sender_fp) {
+                2
+            } else if h
+                .recipient_fps
+                .iter()
+                .any(|fp| verified_contacts.contains(fp))
+                || known_contacts.contains(&h.sender_fp)
+            {
+                1
+            } else {
+                0
+            }
+        };
+
+        let mut candidates: Vec<CarryCandidate> = Vec::new();
+        let mut seen_candidates = std::collections::BTreeSet::new();
+        for row in &merged.index {
+            if row.get("role").and_then(|r| r.as_str()) == Some("CARRY") {
                 if let Ok(h) = serde_json::from_value::<Header>(row["header"].clone()) {
-                    active_fps.insert(h.sender_fp);
-                    active_fps.extend(h.recipient_fps);
+                    let size = merged
+                        .payloads
+                        .get(&h.mail_id)
+                        .map_or(h.payload_size, |p| p.len() as u64);
+                    seen_candidates.insert(h.mail_id.clone());
+                    candidates.push(CarryCandidate {
+                        tier: score_tier(&h),
+                        header: h,
+                        size,
+                        from_relay: false,
+                    });
                 }
             }
-            for row in &merged.receipts {
-                if let Ok(r) = serde_json::from_value::<Receipt>(row.clone()) {
-                    active_fps.insert(r.receiver_fp);
+        }
+        for entry in &relay_entries {
+            if !entry.completed {
+                if let Some(size) = entry.payload_size {
+                    if !seen_candidates.contains(&entry.header.mail_id) {
+                        // Do not re-carry if merged receipts already prove full receipt quorum.
+                        let already_quorum = entry.header.recipient_type == "DIRECT"
+                            && !entry.header.recipient_fps.is_empty()
+                            && identities
+                                .get(&entry.header.sender_fp)
+                                .is_some_and(|sender| {
+                                    entry.header.recipient_fps.iter().all(|fp| {
+                                        identities.get(fp).is_some_and(|receiver| {
+                                            receipts.iter().any(|receipt| {
+                                                receipt.target_mail_id == entry.header.mail_id
+                                                    && receipt.receiver_fp == *fp
+                                                    && protocol::verify_receipt(
+                                                        receipt,
+                                                        &entry.header,
+                                                        sender,
+                                                        receiver,
+                                                    )
+                                                    .is_ok()
+                                            })
+                                        })
+                                    })
+                                });
+                        if !already_quorum {
+                            seen_candidates.insert(entry.header.mail_id.clone());
+                            candidates.push(CarryCandidate {
+                                tier: score_tier(&entry.header),
+                                header: entry.header.clone(),
+                                size,
+                                from_relay: true,
+                            });
+                        }
+                    }
                 }
             }
+        }
+
+        // Highest priority first: trust tier -> URGENT -> DIRECT -> newer created_at -> smaller payload -> mail_id.
+        candidates.sort_by(|a, b| {
+            b.tier
+                .cmp(&a.tier)
+                .then_with(|| (b.header.priority == "URGENT").cmp(&(a.header.priority == "URGENT")))
+                .then_with(|| {
+                    (b.header.recipient_type == "DIRECT").cmp(&(a.header.recipient_type == "DIRECT"))
+                })
+                .then_with(|| b.header.created_at.cmp(&a.header.created_at))
+                .then_with(|| a.size.cmp(&b.size))
+                .then_with(|| a.header.mail_id.cmp(&b.header.mail_id))
+        });
+
+        let mut packed_bytes: u64 = 0;
+        let mut selected_carry = std::collections::BTreeSet::new();
+        let mut deferred = 0usize;
+        for cand in &candidates {
+            if packed_bytes.saturating_add(cand.size) <= effective_budget {
+                packed_bytes = packed_bytes.saturating_add(cand.size);
+                selected_carry.insert(cand.header.mail_id.clone());
+            } else {
+                deferred += 1;
+            }
+        }
+
+        // Demote unselected old CARRY items to EVIDENCE (keeping header, receipts, and users).
+        for row in &mut merged.index {
+            if row.get("role").and_then(|r| r.as_str()) == Some("CARRY") {
+                if let Some(id) = row
+                    .get("header")
+                    .and_then(|h| h.get("mail_id"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned)
+                {
+                    if !selected_carry.contains(&id) {
+                        row["role"] = serde_json::json!("EVIDENCE");
+                        merged.payloads.remove(&id);
+                    }
+                }
+            }
+        }
+
+        // Load payload BLOBs only for selected relay items and insert/upgrade in merged.
+        for cand in &candidates {
+            if cand.from_relay && selected_carry.contains(&cand.header.mail_id) {
+                let payload_opt: Option<Vec<u8>> = self
+                    .db
+                    .query_row(
+                        "SELECT payload FROM relay WHERE mail_id=?1",
+                        [&cand.header.mail_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .flatten();
+                let Some(payload_bytes) = payload_opt else {
+                    continue;
+                };
+                if let Some(&idx) = index_by_id.get(&cand.header.mail_id) {
+                    merged.index[idx]["role"] = serde_json::json!("CARRY");
+                } else {
+                    let idx = merged.index.len();
+                    index_by_id.insert(cand.header.mail_id.clone(), idx);
+                    merged.index.push(serde_json::json!({
+                        "role": "CARRY",
+                        "header": cand.header,
+                    }));
+                }
+                merged
+                    .payloads
+                    .insert(cand.header.mail_id.clone(), payload_bytes);
+            }
+        }
+
+        // Add any referenced identities not already present in merged.users.
+        let mut active_fps = std::collections::BTreeSet::new();
+        for row in &merged.index {
+            if let Ok(h) = serde_json::from_value::<Header>(row["header"].clone()) {
+                active_fps.insert(h.sender_fp);
+                active_fps.extend(h.recipient_fps);
+            }
+        }
+        for row in &merged.receipts {
+            if let Ok(r) = serde_json::from_value::<Receipt>(row.clone()) {
+                active_fps.insert(r.receiver_fp);
+            }
+        }
+        for fp in &active_fps {
+            if !existing_user_fps.contains(fp) {
+                if let Some(id) = identities.get(fp) {
+                    existing_user_fps.insert(fp.clone());
+                    merged.users.push(serde_json::to_value(id)?);
+                }
+            }
+        }
+        if clock_trusted {
             merged.users.retain(|row| {
                 serde_json::from_value::<PublicIdentity>(row.clone())
                     .ok()
                     .is_none_or(|u| active_fps.contains(&u.pk_fp))
             });
         }
+
         let sent_ids: std::collections::BTreeSet<&str> = merged
             .index
             .iter()
@@ -1509,7 +2184,7 @@ impl Node {
         let sent = sent_ids.len();
 
         on_progress(88, "原子写入新一代 U 盘快照…");
-        let commit = media::publish_with_prune(
+        let commit = media::publish_with_options(
             path,
             Some(&old),
             None,
@@ -1517,17 +2192,23 @@ impl Node {
             true,
             || false,
             clock_trusted.then_some(now),
+            Some(effective_budget),
         )?;
-        let tx=self.db.unchecked_transaction()?;
+        let tx = self.db.unchecked_transaction()?;
         for row in &merged.index {
-            if row["role"] != "CARRY" {continue}
-            let header:Header=serde_json::from_value(row["header"].clone())?;
+            if row["role"] != "CARRY" {
+                continue;
+            }
+            let header: Header = serde_json::from_value(row["header"].clone())?;
             for fp in &header.recipient_fps {
                 if old.config.usb_type == "CORE_NODE"
                     || old.config.bound_mail_fps.contains(&header.sender_fp)
                     || old.config.bound_mail_fps.contains(fp)
                 {
-                    tx.execute("INSERT OR IGNORE INTO usb_written VALUES(?1,?2)", params![header.mail_id, fp])?;
+                    tx.execute(
+                        "INSERT OR IGNORE INTO usb_written VALUES(?1,?2)",
+                        params![header.mail_id, fp],
+                    )?;
                 }
             }
         }
@@ -1537,13 +2218,26 @@ impl Node {
         } else {
             String::new()
         };
-        self.save_report(session, now, &format!("U盘 {} 第 {} 代，{admission}，发送 {} 封，接收 {} 封{prune_note}", old.config.usb_uuid, commit.generation, sent, count))?;
+        let defer_note = if deferred > 0 {
+            format!("，容量预算暂缓携带 {deferred} 封")
+        } else {
+            String::new()
+        };
+        self.save_report(
+            session,
+            now,
+            &format!(
+                "U盘 {} 第 {} 代，{admission}，发送 {} 封，接收 {} 封{prune_note}{defer_note}",
+                old.config.usb_uuid, commit.generation, sent, count
+            ),
+        )?;
         on_progress(100, "双向同步完成");
         Ok(SyncSummary {
             generation: commit.generation,
             received: count,
             sent,
             expired_pruned,
+            deferred,
         })
     }
 }
@@ -1614,6 +2308,7 @@ impl Node {
 mod rc1_regression_tests {
     use super::*;
     use crate::media::{self, Snapshot, UsbConfig};
+    use base64::Engine;
 
     #[test]
     fn same_node_delivery_same_account_and_cross_account_lock_isolation() -> anyhow::Result<()> {
@@ -1710,13 +2405,13 @@ mod rc1_regression_tests {
 
         let words = node.export_identity_mnemonic(&a, &id1.pk_fp)?.expect("mnemonic");
         assert_eq!(words.split_whitespace().count(), 18);
-        let ffkey = node.export_identity_ffkey(&a, &id1.pk_fp, "backup-123")?;
+        let ffkey = node.export_identity_ffkey(&a, &id1.pk_fp, "backup-pass-2026")?;
 
         // Invalid checksum or wrong passphrase must fail.
         let mut bad_words: Vec<&str> = words.split_whitespace().collect();
         bad_words[0] = if bad_words[0] == "春灯" { "夏舟" } else { "春灯" };
         assert!(node.restore_identity_from_mnemonic(&a, "坏词", &bad_words.join(" "), 3000).is_err());
-        assert!(node.restore_identity_from_ffkey(&a, &ffkey, "wrong-pass", None, 3000).is_err());
+        assert!(node.restore_identity_from_ffkey(&a, &ffkey, "wrong-pass-2026", None, 3000).is_err());
 
         // Delete id1, have b1 send a direct mail to id1, then restore via mnemonic and verify automatic delivery.
         node.delete_identity(&a, &id1.pk_fp)?;
@@ -1739,7 +2434,7 @@ mod rc1_regression_tests {
 
         // Delete and restore via ffkey.
         node.delete_identity(&a, &id1.pk_fp)?;
-        let restored_fk = node.restore_identity_from_ffkey(&a, &ffkey, "backup-123", None, 3010)?;
+        let restored_fk = node.restore_identity_from_ffkey(&a, &ffkey, "backup-pass-2026", None, 3010)?;
         assert_eq!(restored_fk.pk_fp, id1.pk_fp);
         let settings = node.identity_settings(&a)?;
         assert_eq!(settings.len(), 1);
@@ -1999,11 +2694,13 @@ mod rc1_regression_tests {
         sender_node.compose(&alice, &hdr, &payload, &body, ts)?;
 
         let usb = tempfile::tempdir()?;
+        let mut bound = vec![a1.pk_fp.clone(), b1.pk_fp.clone()];
+        bound.sort();
         let cfg = UsbConfig::signed(
             &ed25519_dalek::SigningKey::from_bytes(&[15; 32]),
             "FIREFLY_NODE",
             1,
-            vec![a1.pk_fp.clone(), b1.pk_fp.clone()],
+            bound,
         )?;
         media::publish(usb.path(), None, Some(&serde_jcs::to_vec(&cfg)?), &Snapshot::default(), true, || true)?;
 
@@ -2021,6 +2718,473 @@ mod rc1_regression_tests {
         assert_eq!(s3.generation, 4);
         assert_eq!(s3.sent, 0);
         assert_eq!(s3.received, 1);
+        Ok(())
+    }
+
+    fn signing_key_for(node: &Node, session: &Session, fp: &str) -> Result<ed25519_dalek::SigningKey> {
+        let mut sec = node.identity_secret(session, fp)?;
+        let sk = ed25519_dalek::SigningKey::from_bytes(&sec[..32].try_into().unwrap());
+        sec.zeroize();
+        Ok(sk)
+    }
+
+    #[test]
+    fn c1_poison_mail_quarantined_without_blocking_login_sync_or_valid_mail() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db_path = dir.path().join("bob.sqlite");
+        // Seed a legacy 4-state local_delivery table first to verify schema migration.
+        {
+            let legacy_db = Connection::open(&db_path)?;
+            legacy_db.execute_batch(
+                "CREATE TABLE local_delivery(mail_id TEXT NOT NULL, receiver_fp TEXT NOT NULL, header_hash TEXT NOT NULL, expires_at INTEGER NOT NULL, confirmed_at INTEGER, state TEXT NOT NULL CHECK(state IN ('WAIT_UNLOCK','NEED_SIGN','SIGNED','EXPIRED')), PRIMARY KEY(mail_id,receiver_fp));",
+            )?;
+        }
+
+        let bob_node = Node::open(&db_path)?;
+        let alice_node = Node::memory()?;
+        let alice = alice_node.create_account("a", "alice", "StrongPass#2026")?;
+        let bob = bob_node.create_account("b", "bob", "StrongPass#2026")?;
+        let a1 = alice_node.create_identity_with_seed(&alice, "Alice")?;
+        let b1 = bob_node.create_identity_with_seed(&bob, "Bob")?;
+        let sk_a = signing_key_for(&alice_node, &alice, &a1.pk_fp)?;
+        bob_node.import_identity(&a1)?;
+        alice_node.import_identity(&b1)?;
+
+        let ts = 1_760_000_000;
+        let body_poison = protocol::Body {
+            subject: "毒信".into(),
+            body_markdown: "将被替换信封".into(),
+            reply_to_id: None,
+            tags: vec![],
+            attachments: vec![],
+        };
+        let (h_base, p_poison) = protocol::create_mail(&a1, &sk_a, &[b1.clone()], &body_poison, ts, ts + 7 * 86400, "NORMAL")?;
+        let h_poison = protocol::forge_poison_header_for_test(h_base, &sk_a, &b1.pk_fp);
+        protocol::verify_header(&h_poison, &a1)?;
+
+        let body_good = protocol::Body {
+            subject: "正常家书".into(),
+            body_markdown: "毒信不应阻止登录与正常收信".into(),
+            reply_to_id: None,
+            tags: vec![],
+            attachments: vec![],
+        };
+        let (h_good, p_good) = protocol::create_mail(&a1, &sk_a, &[b1.clone()], &body_good, ts + 1, ts + 7 * 86400, "NORMAL")?;
+
+        bob_node.ingest(&h_poison, Some(&p_poison), ts + 2)?;
+        bob_node.ingest(&h_good, Some(&p_good), ts + 2)?;
+
+        // Login/process_unlocked succeeds, receives the valid mail, and isolates the poison mail.
+        let (bob_sess, _) = bob_node.unlock_guarded("bob", "StrongPass#2026", ts + 5)?;
+        let received = bob_node.process_unlocked(&bob_sess, ts + 5)?;
+        assert_eq!(received, 1);
+        assert!(bob_node.read_archive(&bob_sess, &h_good.mail_id, &b1.pk_fp, "INBOX").is_ok());
+        assert!(bob_node.read_archive(&bob_sess, &h_poison.mail_id, &b1.pk_fp, "INBOX").is_err());
+
+        let poison_state: String = bob_node.db.query_row(
+            "SELECT state FROM local_delivery WHERE mail_id=?1 AND receiver_fp=?2",
+            params![h_poison.mail_id, b1.pk_fp],
+            |r| r.get(0),
+        )?;
+        assert_eq!(poison_state, "UNDECRYPTABLE");
+        assert!(bob_node.reports(&bob_sess)?.iter().any(|(_, note)| note.contains("隔离")));
+
+        // Subsequent process_unlocked and USB sync complete cleanly without errors.
+        assert_eq!(bob_node.process_unlocked(&bob_sess, ts + 10)?, 0);
+        let usb = tempfile::tempdir()?;
+        let cfg = UsbConfig::signed(&ed25519_dalek::SigningKey::from_bytes(&[20; 32]), "FIREFLY_NODE", 1, vec![b1.pk_fp.clone()])?;
+        media::publish(usb.path(), None, Some(&serde_jcs::to_vec(&cfg)?), &Snapshot::default(), true, || true)?;
+        let summary = bob_node.sync_volume_detailed(&bob_sess, usb.path(), ts + 11)?;
+        assert_eq!(summary.generation, 2);
+
+        // Verify sign_pending error isolation (`SIGN_FAILED`): insert a NEED_SIGN row pointing to corrupted header bytes.
+        let (h_sign_bad, p_sign_bad) = protocol::create_mail(&a1, &sk_a, &[b1.clone()], &body_good, ts + 12, ts + 7 * 86400, "NORMAL")?;
+        bob_node.ingest(&h_sign_bad, Some(&p_sign_bad), ts + 12)?;
+        bob_node.db.execute(
+            "UPDATE local_delivery SET state='NEED_SIGN', confirmed_at=?1 WHERE mail_id=?2 AND receiver_fp=?3",
+            params![ts + 13, h_sign_bad.mail_id, b1.pk_fp],
+        )?;
+        bob_node.db.execute(
+            "UPDATE relay SET header=X'7B7D' WHERE mail_id=?1",
+            [&h_sign_bad.mail_id],
+        )?;
+        assert_eq!(bob_node.sign_pending(&bob_sess)?, 0);
+        let sign_state: String = bob_node.db.query_row(
+            "SELECT state FROM local_delivery WHERE mail_id=?1 AND receiver_fp=?2",
+            params![h_sign_bad.mail_id, b1.pk_fp],
+            |r| r.get(0),
+        )?;
+        assert_eq!(sign_state, "SIGN_FAILED");
+        Ok(())
+    }
+
+    #[test]
+    fn c2_future_timestamp_and_over_14d_rejected_on_admit_compose_and_pruned_from_usb() -> anyhow::Result<()> {
+        let node = Node::memory()?;
+        let alice = node.create_account("a", "alice", "StrongPass#2026")?;
+        let bob = node.create_account("b", "bob", "StrongPass#2026")?;
+        let a1 = node.create_identity_with_seed(&alice, "Alice")?;
+        let b1 = node.create_identity_with_seed(&bob, "Bob")?;
+        let sk_a = signing_key_for(&node, &alice, &a1.pk_fp)?;
+
+        let now = 1_760_000_000u64;
+        let body = protocol::Body {
+            subject: "时间戳测试".into(),
+            body_markdown: "检查未来时间戳与最长有效期".into(),
+            reply_to_id: None,
+            tags: vec![],
+            attachments: vec![],
+        };
+
+        // 1. > 14 days lifetime rejected by protocol.
+        assert!(protocol::create_mail(&a1, &sk_a, &[b1.clone()], &body, now, now + 15 * 86400, "NORMAL").is_err());
+
+        // 2. +24h + 1s future created_at rejected on both ingest and compose.
+        let (h_skew, p_skew) = protocol::create_mail(&a1, &sk_a, &[b1.clone()], &body, now + 86401, now + 86401 + 86400, "NORMAL")?;
+        assert!(matches!(node.ingest(&h_skew, Some(&p_skew), now), Err(NodeError::Denied("未来时间戳"))));
+        assert!(matches!(node.compose(&alice, &h_skew, &p_skew, &body, now), Err(NodeError::Denied("未来时间戳"))));
+
+        // 3. Year 2100 mail rejected even if system clock jumps wildly forward after establishing last_trusted_clock.
+        let y2100 = 4_102_444_800u64;
+        let (h_2100, p_2100) = protocol::create_mail(&a1, &sk_a, &[b1.clone()], &body, y2100, y2100 + 7 * 86400, "NORMAL")?;
+        assert!(node.clock_is_trusted(now)?);
+        assert!(matches!(node.ingest(&h_2100, Some(&p_2100), now), Err(NodeError::Denied("未来时间戳"))));
+        assert!(matches!(node.ingest(&h_2100, Some(&p_2100), y2100), Err(NodeError::Denied("未来时间戳"))));
+
+        // 4. Pre-existing year-2100 entry on a USB is pruned during sync under trusted clock.
+        let usb = tempfile::tempdir()?;
+        let cfg = UsbConfig::signed(&ed25519_dalek::SigningKey::from_bytes(&[21; 32]), "FIREFLY_NODE", 1, vec![a1.pk_fp.clone()])?;
+        let mut snap = Snapshot::default();
+        snap.users.push(serde_json::to_value(&a1)?);
+        snap.users.push(serde_json::to_value(&b1)?);
+        snap.index.push(serde_json::json!({"role":"CARRY","header":h_2100}));
+        snap.payloads.insert(h_2100.mail_id.clone(), p_2100);
+        media::publish(usb.path(), None, Some(&serde_jcs::to_vec(&cfg)?), &snap, true, || true)?;
+
+        let summary = node.sync_volume_detailed(&alice, usb.path(), now + 10)?;
+        assert_eq!(summary.expired_pruned, 1);
+        let after = media::recover(usb.path())?.snapshot;
+        assert!(after.index.is_empty());
+        assert!(after.payloads.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn h1_backbone_over_256mib_budgets_and_evicts_preserving_evidence() -> anyhow::Result<()> {
+        let core_node = Node::memory()?;
+        let admin = core_node.create_account("admin", "admin", "StrongPass#2026")?;
+        core_node.set_node_role(&admin, "CORE_NODE")?;
+
+        let remote_sk = ed25519_dalek::SigningKey::from_bytes(&[30; 32]);
+        let remote_ed = remote_sk.verifying_key().to_bytes();
+        let remote_x = x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from([29; 32])).to_bytes();
+        let remote_recipient = PublicIdentity {
+            pk_fp: protocol::fingerprint(&remote_ed, &remote_x),
+            ed25519_pk: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(remote_ed),
+            x25519_pk: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(remote_x),
+            nickname: "RemoteRecipient".into(),
+        };
+        core_node.import_identity(&remote_recipient)?;
+        drop(remote_sk);
+
+        // Remote stranger sender + verified contact sender.
+        let stranger_sk = ed25519_dalek::SigningKey::from_bytes(&[31; 32]);
+        let stranger_ed = stranger_sk.verifying_key().to_bytes();
+        let stranger_x = x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from([32; 32])).to_bytes();
+        let stranger = PublicIdentity {
+            pk_fp: protocol::fingerprint(&stranger_ed, &stranger_x),
+            ed25519_pk: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(stranger_ed),
+            x25519_pk: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(stranger_x),
+            nickname: "Stranger".into(),
+        };
+        core_node.import_identity(&stranger)?;
+
+        let contact_sk = ed25519_dalek::SigningKey::from_bytes(&[33; 32]);
+        let contact_ed = contact_sk.verifying_key().to_bytes();
+        let contact_x = x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from([34; 32])).to_bytes();
+        let contact = PublicIdentity {
+            pk_fp: protocol::fingerprint(&contact_ed, &contact_x),
+            ed25519_pk: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(contact_ed),
+            x25519_pk: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(contact_x),
+            nickname: "VerifiedFriend".into(),
+        };
+        core_node.save_contact_with_audit(&admin, &contact, "好友", true, Some("IN_PERSON_WORDS"), 1_760_000_000)?;
+
+        let mut policy = core_node.admin_policy(&admin)?;
+        policy.direct_limit = 50;
+        policy.cold_limit = 50;
+        policy.pool_bytes = 600 * 1024 * 1024;
+        policy.untrusted_pool_bytes = 600 * 1024 * 1024;
+        core_node.save_policy(&admin, &policy)?;
+
+        // Check free disk space in temp dir; skip only if test volume has < 350 MiB free.
+        let usb = tempfile::tempdir()?;
+        if media::available_space(usb.path())? < 350 * 1024 * 1024 {
+            return Ok(());
+        }
+        let cfg = UsbConfig::signed(&ed25519_dalek::SigningKey::from_bytes(&[35; 32]), "CORE_NODE", 1, vec![])?;
+        media::publish(usb.path(), None, Some(&serde_jcs::to_vec(&cfg)?), &Snapshot::default(), true, || true)?;
+        core_node.authorize_core(&admin, &cfg.usb_uuid)?;
+
+        // 14 * ~19.5 MiB (~273 MiB > 256 MiB) of stranger DIRECT mails.
+        let ts = 1_760_000_000u64;
+        let raw_chunk = vec![b'X'; 14 * 1024 * 1024 + 512 * 1024]; // ~19.3 MiB base64 in JCS
+        let b64_chunk = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&raw_chunk);
+        for idx in 0..14u64 {
+            let body = protocol::Body {
+                subject: format!("big-{idx}"),
+                body_markdown: "payload".into(),
+                reply_to_id: None,
+                tags: vec![],
+                attachments: vec![protocol::Attachment {
+                    filename: format!("blob-{idx}.txt"),
+                    mime_type: "text/plain".into(),
+                    size_bytes: raw_chunk.len() as u64,
+                    data_b64: b64_chunk.clone(),
+                }],
+            };
+            let (h, p) = protocol::create_mail(&stranger, &stranger_sk, &[remote_recipient.clone()], &body, ts + idx, ts + idx + 7 * 86400, "NORMAL")?;
+            assert!(p.len() > 19 * 1024 * 1024);
+            core_node.ingest(&h, Some(&p), ts + idx)?;
+        }
+
+        // Sync 1 (gen 2): budget = 256 MiB -> carries 13, defers 1, does NOT fail!
+        let s1 = core_node.sync_volume_detailed(&admin, usb.path(), ts + 100)?;
+        assert_eq!(s1.generation, 2);
+        assert_eq!(s1.sent, 13);
+        assert_eq!(s1.deferred, 1);
+        let rec1 = media::recover(usb.path())?;
+        let total1: usize = rec1.snapshot.payloads.values().map(Vec::len).sum();
+        assert!(total1 as u64 <= 256 * 1024 * 1024);
+
+        // Now ingest an URGENT mail from a verified contact: it must evict one stranger CARRY -> EVIDENCE on the USB!
+        let urgent_body = protocol::Body {
+            subject: "urgent-contact".into(),
+            body_markdown: "high priority".into(),
+            reply_to_id: None,
+            tags: vec![],
+            attachments: vec![protocol::Attachment {
+                filename: "urgent.txt".into(),
+                mime_type: "text/plain".into(),
+                size_bytes: raw_chunk.len() as u64,
+                data_b64: b64_chunk.clone(),
+            }],
+        };
+        let (h_urgent, p_urgent) = protocol::create_mail(&contact, &contact_sk, &[remote_recipient.clone()], &urgent_body, ts + 200, ts + 200 + 7 * 86400, "URGENT")?;
+        core_node.ingest(&h_urgent, Some(&p_urgent), ts + 200)?;
+
+        let s2 = core_node.sync_volume_detailed(&admin, usb.path(), ts + 201)?;
+        assert_eq!(s2.generation, 3);
+        let rec2 = media::recover(usb.path())?;
+        assert!(rec2.snapshot.payloads.contains_key(&h_urgent.mail_id));
+        assert!(rec2.snapshot.index.iter().any(|r| r["role"] == "EVIDENCE"));
+        assert!(!usb.path().join("gen_000001").exists());
+        assert!(usb.path().join("gen_000002").exists());
+        assert!(usb.path().join("gen_000003").exists());
+
+        // Raise usb_payload_bytes to 300 MiB -> previously deferred/evicted mails re-hydrate above 256 MiB and load cleanly!
+        policy.usb_payload_bytes = 300 * 1024 * 1024;
+        core_node.save_policy(&admin, &policy)?;
+        let s3 = core_node.sync_volume_detailed(&admin, usb.path(), ts + 202)?;
+        assert_eq!(s3.generation, 4);
+        assert_eq!(s3.deferred, 0);
+        let rec3 = media::recover(usb.path())?;
+        let total3: usize = rec3.snapshot.payloads.values().map(Vec::len).sum();
+        assert!(total3 > 256 * 1024 * 1024);
+        assert_eq!(rec3.snapshot.payloads.len(), 15);
+        Ok(())
+    }
+
+    #[test]
+    fn h2_sybil_flood_capped_by_global_quotas_and_evicted_for_verified_contacts() -> anyhow::Result<()> {
+        let node = Node::memory()?;
+        let admin = node.create_account("admin", "admin", "StrongPass#2026")?;
+        let local_id = node.create_identity_with_seed(&admin, "Local")?;
+
+        let make_remote = |seed: u8, name: &str| -> (PublicIdentity, ed25519_dalek::SigningKey) {
+            let sk = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
+            let ed = sk.verifying_key().to_bytes();
+            let x = x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from([seed + 100; 32])).to_bytes();
+            (
+                PublicIdentity {
+                    pk_fp: protocol::fingerprint(&ed, &x),
+                    ed25519_pk: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(ed),
+                    x25519_pk: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(x),
+                    nickname: name.into(),
+                },
+                sk,
+            )
+        };
+
+        let mut policy = node.admin_policy(&admin)?;
+        policy.batch_global_limit = 5;
+        policy.untrusted_total_limit = 7;
+        policy.untrusted_pool_bytes = 250_000;
+        policy.pool_bytes = 300_000;
+        node.save_policy(&admin, &policy)?;
+
+        let ts = 1_760_000_000u64;
+        let mut snap1 = Snapshot::default();
+        for seed in 1..=10u8 {
+            let (sybil, sk) = make_remote(seed, &format!("Sybil-{seed}"));
+            let body = protocol::Body {
+                subject: format!("spam-{seed}"),
+                body_markdown: "x".repeat(4000),
+                reply_to_id: None,
+                tags: vec![],
+                attachments: vec![],
+            };
+            let (h, p) = protocol::create_mail(&sybil, &sk, &[], &body, ts + seed as u64, ts + 7 * 86400, "NORMAL")?;
+            snap1.users.push(serde_json::to_value(&sybil)?);
+            snap1.index.push(serde_json::json!({"role":"CARRY","header":h}));
+            snap1.payloads.insert(h.mail_id, p);
+        }
+        // Add an unreferenced Sybil identity that must not be imported into public_keys.
+        let (ghost_sybil, _) = make_remote(99, "UnreferencedGhost");
+        snap1.users.push(serde_json::to_value(&ghost_sybil)?);
+
+        let rep1 = node.import_snapshot(&snap1, true, ts + 20)?;
+        assert_eq!(rep1.accepted, 5);
+        assert_eq!(rep1.rejected.get("批次全局配额").copied(), Some(5));
+        assert!(node.address(&ghost_sybil.pk_fp)?.is_none());
+
+        // Second batch from 5 fresh Sybil identities hits untrusted_total_limit = 7.
+        let mut snap2 = Snapshot::default();
+        for seed in 11..=15u8 {
+            let (sybil, sk) = make_remote(seed, &format!("Sybil-{seed}"));
+            let body = protocol::Body {
+                subject: format!("spam2-{seed}"),
+                body_markdown: "y".repeat(4000),
+                reply_to_id: None,
+                tags: vec![],
+                attachments: vec![],
+            };
+            let (h, p) = protocol::create_mail(&sybil, &sk, &[], &body, ts + 30 + seed as u64, ts + 7 * 86400, "NORMAL")?;
+            snap2.users.push(serde_json::to_value(&sybil)?);
+            snap2.index.push(serde_json::json!({"role":"CARRY","header":h}));
+            snap2.payloads.insert(h.mail_id, p);
+        }
+        let rep2 = node.import_snapshot(&snap2, true, ts + 50)?;
+        assert_eq!(rep2.accepted, 2);
+        assert_eq!(rep2.rejected.get("陌生人总配额").copied(), Some(3));
+
+        // Fill relay pool near pool_bytes (300_000) with stranger bytes, then verify verified contact evicts strangers!
+        policy.untrusted_total_limit = 100;
+        policy.batch_global_limit = 100;
+        policy.untrusted_pool_bytes = 240_000;
+        node.save_policy(&admin, &policy)?;
+
+        let (big_stranger, big_sk) = make_remote(21, "BigStranger");
+        node.import_identity(&big_stranger)?;
+        for i in 0..5u64 {
+            let body = protocol::Body {
+                subject: format!("fill-{i}"),
+                body_markdown: "z".repeat(45_000),
+                reply_to_id: None,
+                tags: vec![],
+                attachments: vec![],
+            };
+            let (h, p) = protocol::create_mail(&big_stranger, &big_sk, &[], &body, ts + 60 + i, ts + 7 * 86400, "NORMAL")?;
+            let res = node.ingest(&h, Some(&p), ts + 70);
+            if i < 4 {
+                assert!(res.is_ok());
+            } else {
+                assert!(matches!(res, Err(NodeError::Denied("陌生人空间配额"))));
+            }
+        }
+
+        // Verified contact message (90 KB) exceeds remaining pool_bytes -> evicts stranger entries and succeeds!
+        let (friend, friend_sk) = make_remote(50, "TrustedFriend");
+        node.save_contact_with_audit(&admin, &friend, "好友", true, Some("QR_PHOTO"), ts)?;
+        let friend_body = protocol::Body {
+            subject: "重要家书".into(),
+            body_markdown: "v".repeat(90_000),
+            reply_to_id: None,
+            tags: vec![],
+            attachments: vec![],
+        };
+        let (hf, pf) = protocol::create_mail(&friend, &friend_sk, &[local_id], &friend_body, ts + 80, ts + 7 * 86400, "NORMAL")?;
+        assert!(node.ingest(&hf, Some(&pf), ts + 81)?);
+        let used: u64 = node.db.query_row("SELECT used FROM relay_usage WHERE id=1", [], |r| r.get(0))?;
+        assert!(used <= policy.pool_bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn m1_ffkey_strong_kdf_12char_min_and_legacy_restore() -> anyhow::Result<()> {
+        let node = Node::memory()?;
+        let alice = node.create_account("alice-id", "alice", "StrongPass#2026")?;
+        let id = node.create_identity_with_seed(&alice, "主身份")?;
+
+        // Reject < 12 chars or all identical chars.
+        assert!(node.export_identity_ffkey(&alice, &id.pk_fp, "short-11ch").is_err());
+        assert!(node.export_identity_ffkey(&alice, &id.pk_fp, "aaaaaaaaaaaa").is_err());
+
+        // Strong >= 12 char export embeds Argon2id 64 MiB parameters.
+        let ffkey = node.export_identity_ffkey(&alice, &id.pk_fp, "Strong-Backup-2026")?;
+        let raw_json = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(ffkey.strip_prefix("FFKEY31://").unwrap())?;
+        let parsed: serde_json::Value = serde_json::from_slice(&raw_json)?;
+        assert_eq!(parsed["kdf"]["alg"], "argon2id");
+        assert_eq!(parsed["kdf"]["m_cost"], 65536);
+        assert_eq!(parsed["kdf"]["t_cost"], 3);
+        assert_eq!(parsed["kdf"]["p_cost"], 1);
+
+        // Craft a legacy FFKEY31 without `kdf` using default Argon2 parameters and verify restore compatibility.
+        let legacy_pass = "legacy6";
+        let secret = zeroize::Zeroizing::new(node.identity_secret(&alice, &id.pk_fp)?);
+        let salt = [42u8; 16];
+        let mut wrap = password_key(legacy_pass, &salt)?;
+        let sealed = seal(&wrap, &secret)?;
+        wrap.zeroize();
+        let legacy_obj = serde_json::json!({
+            "v": 31,
+            "nickname": "Legacy",
+            "pk_fp": id.pk_fp,
+            "kdf_salt": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(salt),
+            "nonce": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&sealed[..24]),
+            "ct": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&sealed[24..]),
+        });
+        let legacy_ffkey = format!(
+            "FFKEY31://{}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::to_vec(&legacy_obj)?)
+        );
+
+        node.delete_identity(&alice, &id.pk_fp)?;
+        let restored = node.restore_identity_from_ffkey(&alice, &legacy_ffkey, legacy_pass, None, 1_760_000_000)?;
+        assert_eq!(restored.pk_fp, id.pk_fp);
+        Ok(())
+    }
+
+    #[test]
+    fn l2_l3_unknown_user_auth_and_immutable_cached_nickname() -> anyhow::Result<()> {
+        let node = Node::memory()?;
+        assert!(matches!(node.unlock("nobody", "StrongPass#2026"), Err(NodeError::Authentication)));
+        assert!(matches!(node.unlock_guarded("nobody", "StrongPass#2026", 1000), Err(NodeError::Authentication)));
+
+        let sk = ed25519_dalek::SigningKey::from_bytes(&[77; 32]);
+        let ed = sk.verifying_key().to_bytes();
+        let x = x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from([78; 32])).to_bytes();
+        let fp = protocol::fingerprint(&ed, &x);
+        let original = PublicIdentity {
+            pk_fp: fp.clone(),
+            ed25519_pk: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(ed),
+            x25519_pk: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(x),
+            nickname: "RealAlice".into(),
+        };
+        let spoofed = PublicIdentity {
+            nickname: "SpoofedAdmin".into(),
+            ..original.clone()
+        };
+        node.import_identity(&original)?;
+        node.import_identity(&spoofed)?;
+        assert_eq!(node.address(&fp)?.unwrap().nickname, "RealAlice");
+
+        let mut wrong_key = original.clone();
+        wrong_key.nickname = "Bad".into();
+        let alt_ed = ed25519_dalek::SigningKey::from_bytes(&[79; 32]).verifying_key().to_bytes();
+        wrong_key.ed25519_pk = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(alt_ed);
+        assert!(node.import_identity(&wrong_key).is_err());
         Ok(())
     }
 }

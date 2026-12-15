@@ -81,7 +81,13 @@ fn login(username: String, password: String, state: tauri::State<AppState>) -> R
         let node = state.node.lock().map_err(|e| e.to_string())?;
         match node.unlock_guarded(&key, &password, now) {
             Ok((session, previous_failures)) => {
-                node.process_unlocked(&session, now).map_err(|e| e.to_string())?;
+                if let Err(e) = node.process_unlocked(&session, now) {
+                    let _ = node.save_report(
+                        &session,
+                        now,
+                        &format!("登录后处理待收队列发生局部异常（已跳过异常信件）：{e}"),
+                    );
+                }
                 *current = Some(session);
                 Ok(previous_failures)
             }
@@ -214,7 +220,13 @@ fn send_message(sender: String, kind: String, recipient: String, subject: String
     let expires_at = now.saturating_add(days * 86400);
     let (header,payload)=firefly_mail::protocol::create_mail_with_pow(&id,&signing,&recipients,&body,now,expires_at,"NORMAL",node.outbound_pow_bits().map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
     node.compose(session,&header,&payload,&body,now).map_err(|e|e.to_string())?;
-    node.process_unlocked(session,now).map_err(|e|e.to_string())?;
+    if let Err(e) = node.process_unlocked(session, now) {
+        let _ = node.save_report(
+            session,
+            now,
+            &format!("发信后本地投递处理发生局部异常：{e}"),
+        );
+    }
     Ok(())
 }
 
@@ -269,9 +281,17 @@ async fn usb_receive(
             .scan_import(path, &found, core, now)
             .map_err(|e| e.to_string())?;
         emit_usb_progress(&window, 78, "解密本账号新邮件并生成回执…");
-        let count = node
-            .process_unlocked(session, now)
-            .map_err(|e| e.to_string())?;
+        let count = match node.process_unlocked(session, now) {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = node.save_report(
+                    session,
+                    now,
+                    &format!("接收后解密待收队列发生局部异常：{e}"),
+                );
+                0
+            }
+        };
         emit_usb_progress(&window, 92, "清理过期投递并保存同步报告…");
         if node.clock_is_trusted(now).unwrap_or(false) {
             let _ = node.gc(now, true);
@@ -340,8 +360,13 @@ async fn usb_sync(
                 emit_usb_progress(&window, pct.max(25), label);
             })
             .map_err(|e| e.to_string())?;
+        let defer_note = if summary.deferred > 0 {
+            format!("（容量预算暂缓携带 {} 封）", summary.deferred)
+        } else {
+            String::new()
+        };
         Ok(format!(
-            "已提交第 {} 代，发送 {} 封，接收 {} 封",
+            "已提交第 {} 代，发送 {} 封，接收 {} 封{defer_note}",
             summary.generation, summary.sent, summary.received
         ))
     })

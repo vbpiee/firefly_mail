@@ -15,6 +15,8 @@ use std::{
 
 const FORMAT: &str = "ffusb/3.1";
 const CHUNK: usize = 1024 * 1024;
+pub const DEFAULT_USB_PAYLOAD_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_SNAPSHOT_PAYLOAD_BYTES: u64 = 512 * 1024 * 1024;
 type Result<T> = std::result::Result<T, MediaError>;
 #[derive(Debug)]
 pub enum MediaError {
@@ -422,15 +424,15 @@ fn load(root: &Path, c: &Commit) -> Result<Recovered> {
     let index = sets.pop().unwrap();
     let users = sets.pop().unwrap();
     let mut payloads = BTreeMap::new();
-    let mut total_payload = 0usize;
+    let mut total_payload: u64 = 0;
     for row in &index {
         if row.get("role").and_then(Value::as_str) == Some("CARRY") {
             let id = line_key(row, "index")?;
             let p = read_limited(&payload_path(&dir, &id)?, 20 * CHUNK as u64)?;
             total_payload = total_payload
-                .checked_add(p.len())
+                .checked_add(p.len() as u64)
                 .ok_or(bad("payload total"))?;
-            if total_payload > 256 * CHUNK {
+            if total_payload > MAX_SNAPSHOT_PAYLOAD_BYTES {
                 return Err(bad("snapshot exceeds implementation limit"));
             }
             payloads.insert(id, p);
@@ -483,7 +485,15 @@ pub fn merge(base: &Snapshot, delta: &Snapshot) -> Result<Snapshot> {
             let k = line_key(v, n)?;
             if let Some(prev) = map.get(&k) {
                 if *prev != v {
-                    if n == "index"
+                    if n == "users"
+                        && prev.get("pk_fp") == v.get("pk_fp")
+                        && prev.get("ed25519_pk") == v.get("ed25519_pk")
+                        && prev.get("x25519_pk") == v.get("x25519_pk")
+                        && prev.get("ed25519_pk").and_then(Value::as_str).is_some()
+                        && prev.get("x25519_pk").and_then(Value::as_str).is_some()
+                    {
+                        // Keep existing cached user entry when only unsigned nickname differs.
+                    } else if n == "index"
                         && prev.get("header") == v.get("header")
                         && matches!(
                             (
@@ -519,12 +529,71 @@ pub fn merge(base: &Snapshot, delta: &Snapshot) -> Result<Snapshot> {
     Ok(out)
 }
 fn is_expired(expires_at: u64, now: u64) -> bool {
-    now > expires_at.saturating_add(43200)
+    now > expires_at.saturating_add(crate::protocol::EXPIRY_GRACE_SECS)
 }
 
-/// A carried payload may be removed only after checking every recipient's signed receipt.
-/// Expired entries (past expires_at + 12h grace) may only be pruned when `prune_before_now` is trusted.
-fn validate_retention(old: &Snapshot, new: &Snapshot, prune_before_now: Option<u64>) -> Result<()> {
+pub fn is_invalid_timestamp_header(h: &crate::protocol::Header, now: u64) -> bool {
+    h.expires_at <= h.created_at
+        || h.expires_at - h.created_at > crate::protocol::MAX_MAIL_LIFETIME_SECS
+        || h.created_at > now.saturating_add(crate::protocol::MAX_FUTURE_SKEW_SECS)
+}
+
+pub fn is_invalid_timestamp_receipt(r: &crate::protocol::Receipt, now: u64) -> bool {
+    r.expires_at
+        > now.saturating_add(crate::protocol::MAX_FUTURE_SKEW_SECS + crate::protocol::MAX_MAIL_LIFETIME_SECS)
+}
+
+fn has_receipt_quorum(
+    id: &str,
+    header: &crate::protocol::Header,
+    identities: &BTreeMap<String, crate::protocol::PublicIdentity>,
+    receipts: &[Value],
+) -> bool {
+    if header.recipient_type != "DIRECT" || header.recipient_fps.is_empty() {
+        return false;
+    }
+    let Some(sender) = identities.get(&header.sender_fp) else {
+        return false;
+    };
+    for recipient in &header.recipient_fps {
+        let Some(receiver) = identities.get(recipient) else {
+            return false;
+        };
+        let valid = receipts.iter().any(|r| {
+            serde_json::from_value::<crate::protocol::Receipt>(r.clone())
+                .ok()
+                .is_some_and(|receipt| {
+                    receipt.target_mail_id == id
+                        && receipt.receiver_fp == *recipient
+                        && crate::protocol::verify_receipt(&receipt, header, sender, receiver)
+                            .is_ok()
+                })
+        });
+        if !valid {
+            return false;
+        }
+    }
+    true
+}
+
+/// A carried payload may be removed only after checking every recipient's signed receipt,
+/// or when evicting under an explicit snapshot payload capacity budget (keeping header/receipts).
+/// Expired/invalid-timestamp entries may only be pruned when `prune_before_now` is trusted.
+fn validate_retention(
+    old: &Snapshot,
+    new: &Snapshot,
+    prune_before_now: Option<u64>,
+    payload_budget: Option<u64>,
+) -> Result<()> {
+    let mut new_carry_bytes: u64 = 0;
+    for v in &new.index {
+        if v.get("role").and_then(Value::as_str) == Some("CARRY") {
+            let id = line_key(v, "index")?;
+            if let Some(p) = new.payloads.get(&id) {
+                new_carry_bytes = new_carry_bytes.saturating_add(p.len() as u64);
+            }
+        }
+    }
     let mut live_fps = std::collections::BTreeSet::new();
     if prune_before_now.is_some() {
         for v in &new.index {
@@ -552,10 +621,25 @@ fn validate_retention(old: &Snapshot, new: &Snapshot, prune_before_now: Option<u
         for v in prior {
             let key = line_key(v, name)?;
             if map.get(&key) != Some(&v) {
+                if name == "users" {
+                    if let Some(after_u) = map.get(&key) {
+                        if v.get("pk_fp") == after_u.get("pk_fp")
+                            && v.get("ed25519_pk") == after_u.get("ed25519_pk")
+                            && v.get("x25519_pk") == after_u.get("x25519_pk")
+                            && v.get("ed25519_pk").and_then(Value::as_str).is_some()
+                        {
+                            continue;
+                        }
+                    }
+                }
                 if let Some(now) = prune_before_now {
                     if name == "receipts" {
-                        if let Ok(receipt) = serde_json::from_value::<crate::protocol::Receipt>(v.clone()) {
-                            if is_expired(receipt.expires_at, now) {
+                        if let Ok(receipt) =
+                            serde_json::from_value::<crate::protocol::Receipt>(v.clone())
+                        {
+                            if is_expired(receipt.expires_at, now)
+                                || is_invalid_timestamp_receipt(&receipt, now)
+                            {
                                 continue;
                             }
                         }
@@ -586,8 +670,12 @@ fn validate_retention(old: &Snapshot, new: &Snapshot, prune_before_now: Option<u
         let Some(after) = index.get(&id) else {
             if let Some(now) = prune_before_now {
                 if let Some(h_val) = v.get("header") {
-                    if let Ok(header) = serde_json::from_value::<crate::protocol::Header>(h_val.clone()) {
-                        if is_expired(header.expires_at, now) {
+                    if let Ok(header) =
+                        serde_json::from_value::<crate::protocol::Header>(h_val.clone())
+                    {
+                        if is_expired(header.expires_at, now)
+                            || is_invalid_timestamp_header(&header, now)
+                        {
                             continue;
                         }
                     }
@@ -598,38 +686,25 @@ fn validate_retention(old: &Snapshot, new: &Snapshot, prune_before_now: Option<u
         if *after == v {
             continue;
         }
-        if v.get("role").and_then(Value::as_str) != Some("CARRY")
-            || after.get("role").and_then(Value::as_str) != Some("EVIDENCE")
-            || v.get("header") != after.get("header")
-        {
+        if v.get("header") != after.get("header") {
+            return Err(MediaError::Conflict);
+        }
+        let old_role = v.get("role").and_then(Value::as_str);
+        let new_role = after.get("role").and_then(Value::as_str);
+        if old_role == Some("EVIDENCE") && new_role == Some("CARRY") {
+            continue;
+        }
+        if old_role != Some("CARRY") || new_role != Some("EVIDENCE") {
             return Err(MediaError::Conflict);
         }
         let header: crate::protocol::Header =
             serde_json::from_value(v["header"].clone()).map_err(|_| bad("header"))?;
-        if header.recipient_type != "DIRECT" || header.recipient_fps.is_empty() {
-            return Err(bad("no receipt quorum"));
-        }
-        let sender = identities
-            .get(&header.sender_fp)
-            .ok_or(bad("sender missing"))?;
-        for recipient in &header.recipient_fps {
-            let receiver = identities.get(recipient).ok_or(bad("receiver missing"))?;
-            let mut valid = false;
-            for r in &new.receipts {
-                if let Ok(receipt) = serde_json::from_value::<crate::protocol::Receipt>(r.clone()) {
-                    if receipt.target_mail_id == id
-                        && receipt.receiver_fp == *recipient
-                        && crate::protocol::verify_receipt(&receipt, &header, sender, receiver)
-                            .is_ok()
-                    {
-                        valid = true;
-                        break;
-                    }
-                }
-            }
-            if !valid {
-                return Err(bad("receipt quorum incomplete"));
-            }
+        let dropped_len = old.payloads.get(&id).map_or(0, |p| p.len() as u64);
+        let capacity_evicted = payload_budget.is_some_and(|budget| {
+            dropped_len > 0 && new_carry_bytes.saturating_add(dropped_len) > budget
+        });
+        if !capacity_evicted && !has_receipt_quorum(&id, &header, &identities, &new.receipts) {
+            return Err(bad("receipt quorum incomplete"));
         }
     }
     for v in &new.index {
@@ -678,6 +753,28 @@ pub fn publish_with_prune<F: Fn() -> bool>(
     fully_scanned: bool,
     owner_unlocked: F,
     prune_before_now: Option<u64>,
+) -> Result<Commit> {
+    publish_with_options(
+        root,
+        previous,
+        initial_or_owner_config,
+        snapshot,
+        fully_scanned,
+        owner_unlocked,
+        prune_before_now,
+        None,
+    )
+}
+
+pub fn publish_with_options<F: Fn() -> bool>(
+    root: &Path,
+    previous: Option<&Recovered>,
+    initial_or_owner_config: Option<&[u8]>,
+    snapshot: &Snapshot,
+    fully_scanned: bool,
+    owner_unlocked: F,
+    prune_before_now: Option<u64>,
+    payload_budget: Option<u64>,
 ) -> Result<Commit> {
     directory(root)?;
     let lock_path = root.join(".firefly.lock");
@@ -745,7 +842,7 @@ pub fn publish_with_prune<F: Fn() -> bool>(
         }
     }
     if let Some(p) = previous {
-        validate_retention(&p.snapshot, snapshot, prune_before_now)?;
+        validate_retention(&p.snapshot, snapshot, prune_before_now, payload_budget)?;
     }
     let generation = previous.map_or(1, |p| p.commit.generation + 1);
     let parent = previous.map(|p| p.commit.commit_id.clone());
@@ -870,6 +967,25 @@ pub fn publish_with_prune<F: Fn() -> bool>(
         let verified = recover(root)?;
         if verified.read_only || verified.commit != c {
             return Err(bad("published commit verification"));
+        }
+        // Best-effort cleanup of obsolete generation directories older than COMMIT.prev (gen_{N-1}).
+        let keep_floor = c.generation.saturating_sub(1);
+        if let Ok(entries) = fs::read_dir(root) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(s) = name.to_str() else { continue };
+                let Some(num_str) = s.strip_prefix("gen_") else { continue };
+                if num_str.len() == 6 && num_str.bytes().all(|b| b.is_ascii_digit()) {
+                    if let Ok(gen_num) = num_str.parse::<u64>() {
+                        if gen_num < keep_floor {
+                            let p = entry.path();
+                            if fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_dir()) {
+                                let _ = fs::remove_dir_all(&p);
+                            }
+                        }
+                    }
+                }
+            }
         }
         Ok(c)
     })();
@@ -1039,7 +1155,91 @@ mod tests {
         let mut newer = old.clone();
         newer.index[0]["role"] = Value::String("EVIDENCE".into());
         newer.payloads.clear();
-        assert!(validate_retention(&old, &newer, None).is_err());
+        assert!(validate_retention(&old, &newer, None, None).is_err());
+        assert!(validate_retention(&old, &newer, None, Some(DEFAULT_USB_PAYLOAD_BYTES)).is_err());
+    }
+    #[test]
+    fn capacity_budget_evicts_and_rehydrates_and_merge_keeps_nickname() {
+        let sign = SigningKey::from_bytes(&[10; 32]);
+        let ed = sign.verifying_key().to_bytes();
+        let x = x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from([11; 32])).to_bytes();
+        let sender = crate::protocol::PublicIdentity {
+            pk_fp: crate::protocol::fingerprint(&ed, &x),
+            ed25519_pk: URL_SAFE_NO_PAD.encode(ed),
+            x25519_pk: URL_SAFE_NO_PAD.encode(x),
+            nickname: "Alice".into(),
+        };
+        let body1 = crate::protocol::Body {
+            subject: "m1".into(),
+            body_markdown: "a".repeat(1024),
+            reply_to_id: None,
+            tags: vec![],
+            attachments: vec![],
+        };
+        let body2 = crate::protocol::Body {
+            subject: "m2".into(),
+            body_markdown: "b".repeat(1024),
+            reply_to_id: None,
+            tags: vec![],
+            attachments: vec![],
+        };
+        let (h1, p1) = crate::protocol::create_mail(
+            &sender,
+            &sign,
+            &[],
+            &body1,
+            1_750_000_000,
+            1_750_000_000 + 86400,
+            "NORMAL",
+        )
+        .unwrap();
+        let (h2, p2) = crate::protocol::create_mail(
+            &sender,
+            &sign,
+            &[],
+            &body2,
+            1_750_000_001,
+            1_750_000_001 + 86400,
+            "NORMAL",
+        )
+        .unwrap();
+        let id1 = h1.mail_id.clone();
+        let id2 = h2.mail_id.clone();
+        let mut old = Snapshot::default();
+        old.users.push(serde_json::to_value(&sender).unwrap());
+        old.index.push(serde_json::json!({"role":"CARRY","header":h1}));
+        old.index.push(serde_json::json!({"role":"CARRY","header":h2}));
+        old.payloads.insert(id1.clone(), p1.clone());
+        old.payloads.insert(id2.clone(), p2.clone());
+
+        // Under budget smaller than p1 + p2, dropping p1 to keep p2 is allowed.
+        let budget = (p1.len() + p2.len() - 10) as u64;
+        let mut evicted = old.clone();
+        let pos1 = evicted
+            .index
+            .iter()
+            .position(|r| r["header"]["mail_id"] == id1)
+            .unwrap();
+        evicted.index[pos1]["role"] = Value::String("EVIDENCE".into());
+        evicted.payloads.remove(&id1);
+        assert!(validate_retention(&old, &evicted, None, Some(budget)).is_ok());
+
+        // Re-hydrating EVIDENCE -> CARRY when budget opens up is also allowed.
+        assert!(validate_retention(&evicted, &old, None, Some(1024 * 1024)).is_ok());
+
+        // merge() tolerates differing unsigned nickname on identical keys, rejects key mismatch.
+        let u1 = serde_json::json!({"pk_fp":id1,"ed25519_pk":"ed1","x25519_pk":"x1","nickname":"Alice"});
+        let u1_spoof = serde_json::json!({"pk_fp":id1,"ed25519_pk":"ed1","x25519_pk":"x1","nickname":"Spoof"});
+        let u1_bad = serde_json::json!({"pk_fp":id1,"ed25519_pk":"ed2","x25519_pk":"x1","nickname":"Alice"});
+        let mut base = Snapshot::default();
+        base.users.push(u1.clone());
+        let mut delta_nick = Snapshot::default();
+        delta_nick.users.push(u1_spoof);
+        let merged = merge(&base, &delta_nick).unwrap();
+        assert_eq!(merged.users, vec![u1]);
+        let mut delta_bad = Snapshot::default();
+        delta_bad.users.push(u1_bad);
+        assert!(matches!(merge(&base, &delta_bad), Err(MediaError::Conflict)));
     }
     #[test]
     fn cursor_carries_valid_long_line_across_batches() {

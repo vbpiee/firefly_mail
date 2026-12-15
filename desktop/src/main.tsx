@@ -289,7 +289,7 @@ function Login({
               <div className={`pw-bar ${strength.level}`} style={{ width: `${strength.pct}%` }} />
             </div>
             <div className="pw-meta">
-              <span>口令强度：{strength.label}</span>
+              <span>口令强度：{strength.label}（建议 ≥ 12 位防离线爆破）</span>
               <span>离线不可找回</span>
             </div>
           </div>
@@ -1135,15 +1135,17 @@ function Mailbox({
             )}
             {visibleMessages.map(m => {
               const isSentView = folder === 'SENT' || folder === 'OUTBOX';
+              const senderInfo = m.sender ? resolveParty(m.sender.pk_fp, m.sender.nickname) : null;
               const personLine = isSentView
                 ? '收件人：' +
                   (m.kind === 'PUBLIC'
                     ? 'Public'
                     : m.recipients.map(r => resolveParty(r.pk_fp, r.nickname).name).join('、'))
                 : m.sender
-                ? resolveParty(m.sender.pk_fp, m.sender.nickname).name
+                ? senderInfo && !senderInfo.inContacts && !senderInfo.isMe
+                  ? `${senderInfo.name} (${shortId(m.sender.pk_fp)})`
+                  : senderInfo?.name || m.sender.nickname
                 : shortId(m.owner);
-              const senderInfo = m.sender ? resolveParty(m.sender.pk_fp, m.sender.nickname) : null;
               const unread = !isSentView && m.is_read === false;
               const confirmedCount = m.delivery?.recipients.filter(([, ok]) => ok).length || 0;
               const totalCount = m.delivery?.recipients.length || 0;
@@ -1643,6 +1645,11 @@ function Mailbox({
                       <strong>{resolveParty(selected.sender.pk_fp, selected.sender.nickname).name}</strong>
                       <span className="mono muted">{shortId(selected.sender.pk_fp)}</span>
                       {renderBadge(selected.sender.pk_fp)}
+                      {!isSelectedSenderMine && !isSelectedSenderKnown && (
+                        <span className="muted" style={{ fontSize: '0.78rem' }}>
+                          （来信昵称未经签名，请以本地备注与短 ID 核验为准）
+                        </span>
+                      )}
                     </>
                   ) : (
                     '未记录'

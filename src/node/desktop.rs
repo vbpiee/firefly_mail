@@ -211,10 +211,19 @@ impl Node {
         let rows=stmt.query_map([now],|r|Ok((r.get::<_,Vec<u8>>(0)?,r.get::<_,Vec<u8>>(1)?,r.get(2)?)))?;
         let mut out=Vec::new();
         for r in rows {
-            let(raw,payload,received)=r?;
-            let h:Header=serde_json::from_slice(&raw)?;
-            let sender=self.public_identity(&h.sender_fp)?;
-            if let Ok(body)=protocol::open_mail(&h,&payload,&sender,None){out.push((h,sender,body,received))}
+            let (raw, payload, received) = match r {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            let Ok(h) = serde_json::from_slice::<Header>(&raw) else {
+                continue;
+            };
+            let Ok(sender) = self.public_identity(&h.sender_fp) else {
+                continue;
+            };
+            if let Ok(body) = protocol::open_mail(&h, &payload, &sender, None) {
+                out.push((h, sender, body, received));
+            }
         }
         Ok(out)
     }
@@ -255,11 +264,22 @@ const WORDS_LO: [&str; 16] = ["灯","舟","竹","石","茶","泉","松","桥","�
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
+struct FfKeyKdf {
+    alg: String,
+    m_cost: u32,
+    t_cost: u32,
+    p_cost: u32,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct FfKeyBackup {
     v: u8,
     nickname: String,
     pk_fp: String,
     kdf_salt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kdf: Option<FfKeyKdf>,
     nonce: String,
     ct: String,
 }
@@ -401,8 +421,17 @@ impl Node {
 
     pub fn export_identity_ffkey(&self, session: &Session, fp: &str, passphrase: &str) -> Result<String> {
         use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-        if passphrase.chars().count() < 6 {
-            return Err(NodeError::Invalid("备份口令至少需要 6 个字符".into()));
+        if passphrase.chars().count() < 12 {
+            return Err(NodeError::Invalid(
+                "备份口令至少需要 12 个字符（推荐使用 18 词中文助记词纸面备份）".into(),
+            ));
+        }
+        let mut unique = std::collections::HashSet::new();
+        for ch in passphrase.chars() {
+            unique.insert(ch);
+        }
+        if unique.len() < 2 {
+            return Err(NodeError::Invalid("备份口令过于简单，不能全部使用相同字符".into()));
         }
         let (pub_raw, enc_sk): (Vec<u8>, Vec<u8>) = self
             .db
@@ -417,13 +446,23 @@ impl Node {
         let secret = zeroize::Zeroizing::new(session.decrypt(&enc_sk)?);
         let mut salt = [0u8; 16];
         AeadRng.fill_bytes(&mut salt);
-        let wrapping = zeroize::Zeroizing::new(password_key(passphrase, &salt)?);
+        let wrapping = zeroize::Zeroizing::new(account_password_key(
+            passphrase,
+            &salt,
+            Some((STRONG_ARGON2_M_KIB, STRONG_ARGON2_T, STRONG_ARGON2_P)),
+        )?);
         let sealed = seal(&wrapping, &secret)?;
         let backup = FfKeyBackup {
             v: 31,
             nickname: pub_id.nickname,
             pk_fp: pub_id.pk_fp,
             kdf_salt: URL_SAFE_NO_PAD.encode(salt),
+            kdf: Some(FfKeyKdf {
+                alg: "argon2id".into(),
+                m_cost: STRONG_ARGON2_M_KIB,
+                t_cost: STRONG_ARGON2_T,
+                p_cost: STRONG_ARGON2_P,
+            }),
             nonce: URL_SAFE_NO_PAD.encode(&sealed[..24]),
             ct: URL_SAFE_NO_PAD.encode(&sealed[24..]),
         };
@@ -444,7 +483,9 @@ impl Node {
             "INSERT OR REPLACE INTO identity_backups(account_id,pk_fp,encrypted_seed,backed_up) VALUES(?1,?2,?3,1)",
             params![session.account_id, id.pk_fp, enc_seed],
         )?;
-        self.process_unlocked(session, now)?;
+        if let Err(e) = self.process_unlocked(session, now) {
+            let _ = self.save_report(session, now, &format!("恢复身份后处理待收队列出现局部异常：{e}"));
+        }
         Ok(id)
     }
 
@@ -462,9 +503,22 @@ impl Node {
         if salt.len() != 16 || nonce.len() != 24 {
             return Err(NodeError::Invalid("备份参数长度错误".into()));
         }
+        let kdf_params = match &backup.kdf {
+            Some(k) => {
+                if k.alg != "argon2id"
+                    || !(8192..=524_288).contains(&k.m_cost)
+                    || !(1..=16).contains(&k.t_cost)
+                    || !(1..=8).contains(&k.p_cost)
+                {
+                    return Err(NodeError::Invalid("备份 KDF 参数不受支持或超出安全范围".into()));
+                }
+                Some((k.m_cost, k.t_cost, k.p_cost))
+            }
+            None => None,
+        };
         let mut sealed = nonce;
         sealed.extend(ct);
-        let wrapping = zeroize::Zeroizing::new(password_key(passphrase, &salt)?);
+        let wrapping = zeroize::Zeroizing::new(account_password_key(passphrase, &salt, kdf_params)?);
         let plain = zeroize::Zeroizing::new(unseal(&wrapping, &sealed).map_err(|_| NodeError::Invalid("备份口令错误或文件已损坏".into()))?);
         if plain.len() != 64 {
             return Err(NodeError::Crypto);
@@ -490,7 +544,9 @@ impl Node {
             "INSERT OR REPLACE INTO identity_backups(account_id,pk_fp,encrypted_seed,backed_up) VALUES(?1,?2,NULL,1)",
             params![session.account_id, id.pk_fp],
         )?;
-        self.process_unlocked(session, now)?;
+        if let Err(e) = self.process_unlocked(session, now) {
+            let _ = self.save_report(session, now, &format!("恢复身份后处理待收队列出现局部异常：{e}"));
+        }
         Ok(id)
     }
 }

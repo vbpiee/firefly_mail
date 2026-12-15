@@ -19,6 +19,9 @@ const MAX_INT: u64 = 9_007_199_254_740_991;
 const DIRECT_MAX: usize = 20 * 1024 * 1024;
 const PUBLIC_MAX: usize = 2 * 1024 * 1024;
 pub const POW_DIFFICULTY: u8 = 20;
+pub const MAX_MAIL_LIFETIME_SECS: u64 = 14 * 86400;
+pub const MAX_FUTURE_SKEW_SECS: u64 = 86400;
+pub const EXPIRY_GRACE_SECS: u64 = 43200;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -220,7 +223,7 @@ pub fn verify_header(h: &Header, sender: &PublicIdentity) -> Result<()> {
             && h.created_at <= MAX_INT
             && h.expires_at <= MAX_INT
             && h.expires_at > h.created_at
-            && h.expires_at - h.created_at <= 30 * 86400,
+            && h.expires_at - h.created_at <= MAX_MAIL_LIFETIME_SECS,
         "invalid version or lifetime"
     );
     raw_hex(&h.id_nonce, 16)?;
@@ -412,7 +415,7 @@ pub fn create_mail_with_pow(
         created_at <= MAX_INT
             && expires_at <= MAX_INT
             && expires_at > created_at
-            && expires_at - created_at <= 30 * 86400,
+            && expires_at - created_at <= MAX_MAIL_LIFETIME_SECS,
         "invalid lifetime"
     );
     ensure!(
@@ -648,6 +651,37 @@ pub fn verify_receipt(
 }
 
 #[cfg(test)]
+pub(crate) fn forge_poison_header_for_test(
+    mut h: Header,
+    signing: &SigningKey,
+    target_fp: &str,
+) -> Header {
+    h.hpke_envelopes.insert(
+        target_fp.to_owned(),
+        Envelope {
+            enc: URL_SAFE_NO_PAD.encode([0xaa; 32]),
+            ct: URL_SAFE_NO_PAD.encode([0xbb; 48]),
+        },
+    );
+    let mut pow_prefix = b"FF_POW31\0".to_vec();
+    pow_prefix.extend(without(&h, &["pow_nonce", "signature"]).unwrap());
+    pow_prefix.push(0);
+    let mut prefix_hasher = Sha256::new();
+    prefix_hasher.update(&pow_prefix);
+    for n in 0..=u64::MAX {
+        h.pow_nonce = format!("{n:016x}");
+        let mut hasher = prefix_hasher.clone();
+        hasher.update(h.pow_nonce.as_bytes());
+        let digest: [u8; 32] = hasher.finalize().into();
+        if has_pow(&digest, POW_DIFFICULTY) {
+            break;
+        }
+    }
+    h.signature = URL_SAFE_NO_PAD.encode(signing.sign(&signature_input(&h).unwrap()).to_bytes());
+    h
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     fn identity(ed_seed: u8, x_seed: u8) -> (PublicIdentity, SigningKey, [u8; 32]) {
@@ -763,5 +797,52 @@ mod tests {
         let mut bad_h = h.clone();
         bad_h.subject_preview = "leak".into();
         assert!(verify_header(&bad_h, &sender).is_err());
+    }
+    #[test]
+    fn rejects_lifetime_exceeding_14_days() {
+        let (sender, sign, _) = identity(11, 12);
+        let (rcpt, _, _) = identity(13, 14);
+        let body = Body {
+            subject: "ttl".into(),
+            body_markdown: "lifetime test".into(),
+            reply_to_id: None,
+            tags: vec![],
+            attachments: vec![],
+        };
+        let (h14, _) = create_mail(
+            &sender,
+            &sign,
+            &[rcpt.clone()],
+            &body,
+            1_750_000_000,
+            1_750_000_000 + MAX_MAIL_LIFETIME_SECS,
+            "NORMAL",
+        )
+        .unwrap();
+        verify_header(&h14, &sender).unwrap();
+        assert!(create_mail(
+            &sender,
+            &sign,
+            &[rcpt.clone()],
+            &body,
+            1_750_000_000,
+            1_750_000_000 + MAX_MAIL_LIFETIME_SECS + 1,
+            "NORMAL",
+        )
+        .is_err());
+        assert!(create_mail(
+            &sender,
+            &sign,
+            &[rcpt.clone()],
+            &body,
+            1_750_000_000,
+            1_750_000_000 + 30 * 86400,
+            "NORMAL",
+        )
+        .is_err());
+        let mut forged = h14.clone();
+        forged.expires_at = forged.created_at + MAX_MAIL_LIFETIME_SECS + 1;
+        forged.signature = URL_SAFE_NO_PAD.encode(sign.sign(&signature_input(&forged).unwrap()).to_bytes());
+        assert!(verify_header(&forged, &sender).is_err());
     }
 }

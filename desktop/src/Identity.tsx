@@ -407,7 +407,7 @@ export function IdentityWorkspace({
               </div>
             </div>
             <p className="muted" style={{ fontSize: 12.5, marginTop: 0 }}>
-              请将助记词抄写在纸上或把加密备份存到离线介质，切勿发给他人或上传联网网盘。
+              <strong>首选建议纸面抄写 18 词助记词（128-bit 熵，不可暴力破解）</strong>；若导出加密 `.ffkey` 文件，请设置 ≥ 12 位高强度口令并仅存于离线私密介质，切勿随意拍照留存或上传网盘。
             </p>
             {mnemonic ? (
               <div>
@@ -427,20 +427,20 @@ export function IdentityWorkspace({
               </p>
             )}
             <div className="card-box tinted" style={{ marginTop: 10 }}>
-              <strong style={{ fontSize: 13 }}>导出加密备份包（.ffkey）</strong>
+              <strong style={{ fontSize: 13 }}>导出加密备份包（.ffkey · Argon2id 64 MiB）</strong>
               <label style={{ margin: '8px 0' }}>
-                设置备份口令（至少 6 位，恢复时使用）
+                设置备份口令（至少 12 位，建议字母+数字+符号，恢复时使用）
                 <input
                   type="password"
                   value={passphrase}
-                  placeholder="请输入备份口令"
+                  placeholder="请输入至少 12 位备份口令"
                   onChange={e => setPassphrase(e.target.value)}
                 />
               </label>
               <button
                 type="button"
                 className="soft-btn"
-                disabled={backupBusy || passphrase.length < 6}
+                disabled={backupBusy || passphrase.length < 12}
                 onClick={generateFfkey}
               >
                 生成加密备份串

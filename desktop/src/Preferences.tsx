@@ -114,6 +114,9 @@ export default function Preferences({
           所有本地账号、身份密钥、通讯录与邮件均加密保存在以下应用数据目录的 <code>firefly.sqlite</code> 中（升级客户端不会覆盖此目录）：
         </p>
         <div className="path">{dataDir || '应用数据目录'}</div>
+        <p className="muted" style={{ fontSize: '0.82rem', margin: '8px 0 0' }}>
+          安全边界提示：本地库主密钥采用 Argon2id（64 MiB）包裹；若设备或数据库文件落入他人手中，离线抗爆破强度取决于您的登录口令复杂度，建议使用 12 位以上强口令并开启系统全盘加密。
+        </p>
       </section>
     </div>
   );

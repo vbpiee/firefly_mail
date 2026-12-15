@@ -87,7 +87,7 @@ async function runAcceptance(fixture) {
   try {
     step='登录页项目简介与注册密码确认'; trace(step);
     await click('项目简介');
-    await until(()=>q('[role=dialog]')?.textContent.includes('rc1.3') && q('[role=dialog]')?.textContent.includes('愿「萤火之光」伴你身边，希望永在！'),'登录页项目简介弹窗');
+    await until(()=>q('[role=dialog]')?.textContent.includes('rc1.4') && q('[role=dialog]')?.textContent.includes('愿「萤火之光」伴你身边，希望永在！'),'登录页项目简介弹窗');
     await click('关闭');
     await click('创建账号');
     await fill('.login input[list]','验收账号');
@@ -404,21 +404,21 @@ async function runAcceptance(fixture) {
     await click('确认已当面核验');
     await until(()=>q('[data-section="contact-verify"]')?.innerText.includes('已当面核验 · 核验历史') && !q('[data-verify-method="in-person"]'),'已核验隐藏输入框并展示核验历史');
 
-    // Unverify then verify Way 2 (12-char code with dedicated confirm button)
+    // Unverify then verify Way 2 (20-char 100-bit code with dedicated confirm button; reject legacy 12-char)
     await click('取消核验');
     await click('确认取消核验');
     await until(()=>q('[data-verify-method="code"]'),'取消核验后恢复独立核验区');
     await fill('[aria-label="手机核验确认码"]', 'VRF-0000-0000-0000');
     await click('确认码核验');
-    await until(()=>q('.error')?.textContent.includes('核验确认码不匹配'),'错误确认码被拒');
+    await until(()=>q('.error')?.textContent.includes('核验确认码不匹配'),'错误或旧版 12 位确认码被拒');
     const [activeContact] = await invoke('contact_list');
     const vBytes = new Uint8Array([...new TextEncoder().encode('FF_VERIFY31\0'), ...activeContact[0].pk_fp.match(/../g).map(h=>parseInt(h,16))]);
     const vDigest = new Uint8Array(await crypto.subtle.digest('SHA-256', vBytes));
-    const vBits = Array.from(vDigest, b => b.toString(2).padStart(8, '0')).join('').slice(0, 60);
+    const vBits = Array.from(vDigest, b => b.toString(2).padStart(8, '0')).join('').slice(0, 100);
     const vCode = 'VRF-' + vBits.match(/.{5}/g).map(b => '0123456789ABCDEFGHJKMNPQRSTVWXYZ'[parseInt(b, 2)]).join('').match(/.{4}/g).join('-');
     await fill('[aria-label="手机核验确认码"]', vCode);
     await click('确认码核验');
-    await until(()=>q('[data-section="contact-verify"]')?.innerText.includes('已当面核验 · 核验历史'),'12 位确认码独立确认升级核验');
+    await until(()=>q('[data-section="contact-verify"]')?.innerText.includes('已当面核验 · 核验历史'),'20 位确认码独立确认升级核验');
 
     // Unverify then verify Way 1 (QR photo staged check + dedicated confirm button)
     await click('取消核验');
@@ -453,7 +453,7 @@ async function runAcceptance(fixture) {
     await fill('article select','15');
 
     // Verify sidebar version modal and same-account dual-identity reply + header identity filter
-    if(!q('.version-btn')?.textContent.includes('rc1.3')) throw Error('左下角版本号未显示 rc1.3');
+    if(!q('.version-btn')?.textContent.includes('rc1.4')) throw Error('左下角版本号未显示 rc1.4');
     await click('项目简介');
     await until(()=>q('[role=dialog]')?.textContent.includes('ffusb/3.1') && q('[role=dialog]')?.textContent.includes('愿「萤火之光」伴你身边，希望永在！'),'左下角版本号弹窗展示项目简介');
     await click('关闭');
@@ -489,6 +489,9 @@ async function runAcceptance(fixture) {
     await click('备份密钥');
     await until(()=>document.querySelectorAll('.mnemonic-cell').length===18,'展示 18 词助记词');
     const mnemonic=[...document.querySelectorAll('.mnemonic-cell')].map(el=>el.textContent.replace(/^\d+\./,'').trim()).join(' ');
+    await fill('[role=dialog] input[type=password]','short-pw');
+    await sleep(30);
+    if(!button('生成加密备份串')?.disabled) throw Error('低于 12 位备份口令不应允许生成 .ffkey');
     await fill('[role=dialog] input[type=password]','rc1-backup-pw');
     await click('生成加密备份串');
     const ffkeyText=await until(()=>q('[role=dialog] textarea')?.value.startsWith('FFKEY31://')&&q('[role=dialog] textarea').value,'生成 ffkey');

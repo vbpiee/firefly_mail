@@ -7,6 +7,10 @@ type Policy = {
   cold_limit: number;
   pow_bits: number;
   pool_bytes: number;
+  batch_global_limit: number;
+  untrusted_total_limit: number;
+  untrusted_pool_bytes: number;
+  usb_payload_bytes: number;
   banned: string[];
 };
 
@@ -14,8 +18,12 @@ const fields = [
   ['direct_limit', '每位发件人的定向邮件上限', 0, 4294967295],
   ['public_limit', '每位发件人的公共邮件上限', 0, 4294967295],
   ['cold_limit', '未核验发件人每批新信上限', 0, 4294967295],
+  ['batch_global_limit', '单批陌生人全局新信上限', 0, 4294967295],
+  ['untrusted_total_limit', '陌生人活跃总条数上限', 0, 4294967295],
   ['pow_bits', 'PoW 难度（位）', 20, 32],
   ['pool_bytes', '中转池空间上限（字节）', 0, 2 ** 50],
+  ['untrusted_pool_bytes', '陌生人总空间配额上限（字节）', 0, 2 ** 50],
+  ['usb_payload_bytes', '单次 U 盘快照负载预算（字节，20 MiB–512 MiB）', 20 * 1024 * 1024, 512 * 1024 * 1024],
 ] as const;
 
 function formatBytes(bytes: number): string {
@@ -58,14 +66,17 @@ export default function AdminPolicy() {
       <h3 style={{ marginTop: 0, fontSize: 15 }}>防 DoS 准入阈值与空间配额</h3>
       {policy && (
         <div className="policy">
-          {fields.map(([key, label, min, max]) => (
-            <label key={key} className={key === 'pool_bytes' ? 'full-span' : undefined}>
-              <span>
-                {label}
-                {key === 'pool_bytes' ? (
-                  <span className="muted">（约 {formatBytes(policy.pool_bytes)}）</span>
-                ) : null}
-              </span>
+          {fields.map(([key, label, min, max]) => {
+            const isByteField =
+              key === 'pool_bytes' || key === 'untrusted_pool_bytes' || key === 'usb_payload_bytes';
+            return (
+              <label key={key} className={isByteField ? 'full-span' : undefined}>
+                <span>
+                  {label}
+                  {isByteField ? (
+                    <span className="muted">（约 {formatBytes(policy[key])}）</span>
+                  ) : null}
+                </span>
               <input
                 name={key}
                 type="number"
@@ -77,7 +88,8 @@ export default function AdminPolicy() {
                 onChange={e => setPolicy({ ...policy, [key]: e.target.valueAsNumber })}
               />
             </label>
-          ))}
+            );
+          })}
           <label className="full-span">
             封禁发件人（每行一个完整指纹）
             <textarea

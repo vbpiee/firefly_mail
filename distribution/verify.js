@@ -26,7 +26,7 @@ function decode(value) {
 }
 function confirmation(hash) {
   let result = '';
-  for (let i = 0; i < 60; i += 5) {
+  for (let i = 0; i < 100; i += 5) {
     let part = 0;
     for (let bit = i; bit < i + 5; bit++) part = (part << 1) | ((hash[bit >> 3] >> (7 - (bit & 7))) & 1);
     result += alphabet[part];

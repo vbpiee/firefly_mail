@@ -10,7 +10,7 @@ type QrCheckState = { matched: boolean; fp: string; nickname: string; message: s
 
 const METHOD_LABELS: Record<string, string> = {
   QR_PHOTO: '回传二维码照片核对',
-  VERIFY_CODE: '12 位核验确认码',
+  VERIFY_CODE: '20 位核验确认码（100-bit）',
   IN_PERSON_WORDS: '短 ID + 四词人工核对',
   MANUAL_UNVERIFY: '手动取消核验',
   MANUAL: '手动核验',
@@ -27,7 +27,7 @@ async function verifyCode(fp: string) {
   const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
   const bits = Array.from(hash, b => b.toString(2).padStart(8, '0'))
     .join('')
-    .slice(0, 60);
+    .slice(0, 100);
   const code = bits
     .match(/.{5}/g)!
     .map(b => '0123456789ABCDEFGHJKMNPQRSTVWXYZ'[parseInt(b, 2)])
@@ -164,9 +164,9 @@ export default function Contacts({
     }
     try {
       if ((await verifyCode(card.pk_fp)) !== normalized) {
-        throw Error('核验确认码不匹配，请仔细核对 12 位确认码');
+        throw Error('核验确认码不匹配，请仔细核对 20 位确认码（100-bit）');
       }
-      await commitVerification('VERIFY_CODE', '12 位核验确认码一致，已升级为「已当面核验」');
+      await commitVerification('VERIFY_CODE', '20 位核验确认码一致，已升级为「已当面核验」');
     } catch (e) {
       setError(String(e));
     }
@@ -273,7 +273,7 @@ export default function Contacts({
       <div className="page-header">
         <div>
           <h2>联系人与核验</h2>
-          <p className="sub">按当前账号严格隔离，支持二维码照片比对、12 位确认码与短 ID + 四词防误点核验</p>
+          <p className="sub">按当前账号严格隔离，支持二维码照片比对、20 位确认码（100-bit）与短 ID + 四词防误点核验</p>
         </div>
         <div className="page-actions">
           <HelpButton onClick={() => onOpenHelp('contacts')} label="核验帮助" />
@@ -549,10 +549,10 @@ export default function Contacts({
                         )}
                       </div>
 
-                      {/* 方式 2：手机 12 位核验确认码（独立确认按钮） */}
+                      {/* 方式 2：手机 20 位核验确认码（独立确认按钮） */}
                       <div className="verify-method-card" data-verify-method="code">
                         <div className="verify-method-head">
-                          <strong>方式二 · 手机 12 位核验确认码</strong>
+                          <strong>方式二 · 手机 20 位核验确认码（100-bit）</strong>
                           <span className="muted" style={{ fontSize: '0.8rem' }}>通过 verify.html 离线对照生成</span>
                         </div>
                         <div className="verify-method-row">
@@ -560,7 +560,7 @@ export default function Contacts({
                             className="field-input mono"
                             aria-label="手机核验确认码"
                             value={code}
-                            placeholder="VRF-XXXX-XXXX-XXXX"
+                            placeholder="VRF-XXXX-XXXX-XXXX-XXXX-XXXX"
                             onChange={e => setCode(e.target.value)}
                           />
                           <button
