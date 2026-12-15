@@ -56,7 +56,38 @@ fn native_folder(window:tauri::WebviewWindow)->Result<Option<String>,String>{
 }
 
 #[cfg(all(not(feature="gui-acceptance"), not(any(target_os="windows",target_os="macos"))))]
-fn native_folder(_:tauri::WebviewWindow)->Result<Option<String>,String>{Err("当前平台不支持桌面选盘".into())}
+fn native_folder(_:tauri::WebviewWindow)->Result<Option<String>,String>{
+    use std::process::Command;
+    let try_cmd = |prog: &str, args: &[&str]| -> Option<Result<Option<String>, String>> {
+        match Command::new(prog).args(args).output() {
+            Ok(out) if out.status.success() => {
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                Some(Ok(if s.is_empty() { None } else { Some(s) }))
+            }
+            Ok(out) if out.status.code() == Some(1) => Some(Ok(None)),
+            Ok(out) => Some(Err(format!(
+                "目录选择器执行失败（{prog}）：{}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => Some(Err(format!("无法启动目录选择器（{prog}）：{e}"))),
+        }
+    };
+    if let Some(res) = try_cmd(
+        "zenity",
+        &["--file-selection", "--directory", "--title=选择 U 盘或客户端分发目录"],
+    ) {
+        return res;
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
+    if let Some(res) = try_cmd(
+        "kdialog",
+        &["--getexistingdirectory", &home, "--title", "选择 U 盘或客户端分发目录"],
+    ) {
+        return res;
+    }
+    Err("未检测到系统目录选择对话框（zenity / kdialog），请安装 zenity 或点击页面中的「手动输入路径…」选择目录".into())
+}
 
 fn has_marker(root: &Path) -> bool {
     ["COMMIT.json","COMMIT.prev",".staging",".firefly.lock","gen_000001"].iter()
@@ -79,12 +110,18 @@ pub fn usb_init(path: String, kind: String, state: State<AppState>) -> Result<()
     let node = state.node.lock().map_err(|e|e.to_string())?;
     if kind == "CORE_NODE" && !node.is_admin(session).map_err(|e|e.to_string())? {return Err("需要管理员账号".into())}
     let path = Path::new(&path);
-    if !path.ends_with("Firefly_USB_Root") || has_marker(path.parent().ok_or("无效目录")?) {return Err("请选择未初始化的 U 盘".into())}
+    let parent = path.parent().ok_or("无效目录")?;
+    if !path.ends_with("Firefly_USB_Root") || has_marker(parent) {return Err("请选择未初始化的 U 盘".into())}
+    #[cfg(not(feature = "gui-acceptance"))]
+    {
+        let fs_name = media::detect_filesystem_type(parent);
+        media::validate_init_filesystem(&kind, fs_name.as_deref())?;
+    }
     let key = SigningKey::generate(&mut rand::rngs::OsRng);
     let config = UsbConfig::signed(&key,&kind,1,vec![]).map_err(|e|e.to_string())?;
     let bytes = protocol::jcs(&config).map_err(|e|e.to_string())?;
     if path.try_exists().map_err(|e|e.to_string())? {return Err("该目录已存在，请重新选盘".into())}
-    let stage=tempfile::Builder::new().prefix(".firefly-init-").tempdir_in(path.parent().ok_or("无效目录")?).map_err(|e|e.to_string())?;
+    let stage=tempfile::Builder::new().prefix(".firefly-init-").tempdir_in(parent).map_err(|e|e.to_string())?;
     node.register_owned_usb(session,&config.usb_uuid,key.as_bytes()).map_err(|e|e.to_string())?;
     media::publish(stage.path(),None,Some(&bytes),&Snapshot::default(),true,||true).map_err(|e|e.to_string())?;
     fs::rename(stage.path(),path).map_err(|e|e.to_string())?;
@@ -103,12 +140,39 @@ pub fn usb_bind(path: String, uuid: String, mut members: Vec<String>, state: Sta
     let secret = Zeroizing::new(node.usb_owner_secret(session,&uuid).map_err(|_|"只有归属账号可更新绑定")?);
     let key = SigningKey::from_bytes(secret.as_slice().try_into().map_err(|_|"无效的管理密钥")?);
     let ids = node.account_identities(session).map_err(|e|e.to_string())?;
-    if members.iter().any(|fp| !ids.iter().any(|id| &id.pk_fp == fp)) {return Err("只能绑定本账号启用的身份".into())}
+    let delegated = node.verified_usb_delegations(session, &uuid).map_err(|e|e.to_string())?;
+    if members.iter().any(|fp| !ids.iter().any(|id| &id.pk_fp == fp) && !delegated.iter().any(|(id, _)| &id.pk_fp == fp)) {
+        return Err("只能绑定本账号已启用身份或同机已授权代收发的身份".into());
+    }
     members.sort();
+    members.dedup();
     let config = UsbConfig::signed(&key,"FIREFLY_NODE",old.config.revision.checked_add(1).ok_or("配置版本溢出")?,members).map_err(|e|e.to_string())?;
     let bytes = protocol::jcs(&config).map_err(|e|e.to_string())?;
     media::publish(path,Some(&old),Some(&bytes),&old.snapshot,true,||true).map_err(|e|e.to_string())?;
     node.set_usb_members(session,&uuid,&config.bound_mail_fps).map_err(|e|e.to_string())
+}
+
+#[tauri::command]
+pub fn usb_delegate(path: String, uuid: String, fp: String, grant: bool, state: State<AppState>) -> Result<(), String> {
+    let current = state.session.lock().map_err(|e| e.to_string())?;
+    let session = current.as_ref().ok_or("账号已锁定")?;
+    let node = state.node.lock().map_err(|e| e.to_string())?;
+    let meta = media::recover_meta(Path::new(&path)).map_err(|e| e.to_string())?;
+    if meta.config.usb_uuid != uuid || meta.config.usb_type != "FIREFLY_NODE" {
+        return Err("仅同机萤火 U 盘支持代收发委托".into());
+    }
+    if !meta.read_only {
+        node.remember_volume_meta(&meta.commit, &meta.config, &meta.config_bytes).map_err(|e| e.to_string())?;
+    }
+    if grant {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| e.to_string())?
+            .as_secs();
+        node.grant_usb_delegation(session, &uuid, &fp, now).map_err(|e| e.to_string())
+    } else {
+        node.revoke_usb_delegation(session, &uuid, &fp).map_err(|e| e.to_string())
+    }
 }
 
 fn format_capacity(bytes: u64) -> String {
@@ -148,7 +212,7 @@ pub fn export_distribution(source:String,path:String,state:State<AppState>) -> R
     let session=state.session.lock().map_err(|e|e.to_string())?;
     session.as_ref().ok_or("账号已锁定")?;
     let root=Path::new(&path);
-    media::recover(root).map_err(|e|e.to_string())?;
+    media::recover_meta(root).map_err(|e|e.to_string())?;
     let target=root.join("client_installers");
     if target.exists() {return Err("该盘已有 client_installers，请先移走旧分发目录".into())}
     let source=Path::new(&source);
@@ -201,5 +265,12 @@ mod tests {
         let err = check_export_space(500 * 1024 * 1024, required).unwrap_err();
         assert!(err.contains("剩余空间不足"));
         assert!(check_export_space(700 * 1024 * 1024, required).is_ok());
+    }
+
+    #[test]
+    fn core_usb_rejects_ntfs_and_allows_exfat() {
+        assert!(firefly_mail::media::validate_init_filesystem("CORE_NODE", Some("NTFS")).is_err());
+        assert!(firefly_mail::media::validate_init_filesystem("CORE_NODE", Some("exFAT")).is_ok());
+        assert!(firefly_mail::media::validate_init_filesystem("FIREFLY_NODE", Some("NTFS")).is_ok());
     }
 }

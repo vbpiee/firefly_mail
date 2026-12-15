@@ -16,6 +16,9 @@ fn default_untrusted_pool_bytes() -> u64 {
 fn default_usb_payload_bytes() -> u64 {
     crate::media::DEFAULT_USB_PAYLOAD_BYTES
 }
+fn default_core_usb_payload_bytes() -> u64 {
+    crate::media::DEFAULT_CORE_USB_PAYLOAD_BYTES
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -33,6 +36,8 @@ pub struct AdmissionPolicy {
     pub untrusted_pool_bytes: u64,
     #[serde(default = "default_usb_payload_bytes")]
     pub usb_payload_bytes: u64,
+    #[serde(default = "default_core_usb_payload_bytes")]
+    pub core_usb_payload_bytes: u64,
     pub banned: BTreeSet<String>,
 }
 
@@ -48,6 +53,7 @@ impl Default for AdmissionPolicy {
             untrusted_total_limit: default_untrusted_total_limit(),
             untrusted_pool_bytes: default_untrusted_pool_bytes(),
             usb_payload_bytes: default_usb_payload_bytes(),
+            core_usb_payload_bytes: default_core_usb_payload_bytes(),
             banned: Default::default(),
         }
     }
@@ -68,6 +74,8 @@ impl AdmissionPolicy {
             || self.untrusted_pool_bytes > (1 << 50)
             || self.usb_payload_bytes < 20 * 1024 * 1024
             || self.usb_payload_bytes > crate::media::MAX_SNAPSHOT_PAYLOAD_BYTES
+            || self.core_usb_payload_bytes < 20 * 1024 * 1024
+            || self.core_usb_payload_bytes > crate::media::MAX_CORE_SNAPSHOT_PAYLOAD_BYTES
             || !(POW_DIFFICULTY..=32).contains(&self.pow_bits)
             || self.banned.len() > 4096
             || self.banned.iter().any(|fp| {
@@ -198,9 +206,9 @@ impl AdmissionPolicy {
         )?;
         if count >= limit {
             return Err(NodeError::Denied(if direct {
-                "定向配额"
+                "加密私信配额"
             } else {
-                "公共配额"
+                "公共邮件配额"
             }));
         }
         if !trusted_sender {

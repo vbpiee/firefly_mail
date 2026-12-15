@@ -93,19 +93,21 @@ export function IdentityCard({
           </div>
           <p className="muted" style={{ margin: '6px 0 4px', fontSize: 12 }}>完整公钥指纹</p>
           <code>{pk_fp}</code>
-          <label style={{ display: 'block', marginTop: 10 }}>
-            <span style={{ fontSize: 12, fontWeight: 600 }}>离线核验名片</span>
-            <textarea readOnly rows={3} value={card} />
-          </label>
-          <div className="page-actions" style={{ marginTop: 10 }}>
-            <button type="button" className="primary" onClick={() => copy(card, ' FFCARD 名片')}>
-              复制 FFCARD 名片
-            </button>
-            <button type="button" className="secondary" onClick={() => copy(pk_fp, '完整指纹')}>
-              复制指纹
-            </button>
-            {extraAction}
-          </div>
+        </div>
+      </div>
+      <div className="identity-card-footer">
+        <label style={{ display: 'block', marginTop: 12 }}>
+          <span style={{ fontSize: 12, fontWeight: 600 }}>离线核验名片</span>
+          <textarea readOnly rows={3} value={card} />
+        </label>
+        <div className="page-actions" style={{ marginTop: 10 }}>
+          <button type="button" className="primary" onClick={() => copy(card, ' FFCARD 名片')}>
+            复制 FFCARD 名片
+          </button>
+          <button type="button" className="secondary" onClick={() => copy(pk_fp, '完整指纹')}>
+            复制指纹
+          </button>
+          {extraAction}
         </div>
       </div>
     </section>

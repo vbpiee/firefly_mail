@@ -299,6 +299,47 @@ a:focus-visible {
   color: var(--ff-muted);
 }
 
+.terms-agree-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px;
+  margin: 12px 0 4px;
+  font-size: 0.86rem;
+  color: var(--ff-secondary-text);
+}
+
+.login-card .terms-check-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  font-size: 0.86rem;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.login-card .terms-check-label input[type='checkbox'] {
+  width: auto;
+  display: inline-block;
+  margin: 0;
+  padding: 0;
+}
+
+.login-card .inline-link-btn {
+  width: auto;
+  display: inline;
+  margin: 0;
+  padding: 0 2px;
+  border: 0;
+  background: transparent;
+  color: var(--ff-primary);
+  font-size: 0.86rem;
+  font-weight: 600;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
 /* Main App Shell */
 .shell {
   height: 100vh;
@@ -672,6 +713,9 @@ nav.sidebar {
   font-size: 0.78rem;
   color: var(--ff-muted);
   line-height: 1.5;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
 }
 
 /* Middle Mail List Pane */
@@ -1511,6 +1555,7 @@ article.workspace-main {
 }
 
 .identity-info textarea,
+.identity-card-footer textarea,
 .field-input,
 .field-textarea,
 .policy input,
@@ -1862,14 +1907,15 @@ article.workspace-main {
 
 /* Version button & About modal */
 .version-btn {
-  margin-top: 6px;
-  padding: 3px 8px;
-  border-radius: 6px;
+  width: 100%;
+  padding: 6px 10px;
+  border-radius: 7px;
   font-size: 0.78rem;
   font-weight: 600;
   color: var(--ff-primary-soft-text);
   background: var(--ff-primary-soft);
   border: 1px solid var(--ff-primary-soft-border);
+  cursor: pointer;
 }
 
 .version-btn:hover {
@@ -2209,6 +2255,26 @@ article.workspace-main {
   border: 1px solid var(--ff-danger);
 }
 
+.verify-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.verify-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+.verify-row-label {
+  min-width: 3.6em;
+  font-size: 0.94rem;
+  font-weight: 700;
+  color: var(--ff-secondary-text);
+}
+
 .verify-pills {
   display: flex;
   flex-wrap: wrap;
@@ -2228,6 +2294,17 @@ article.workspace-main {
   font-weight: 600;
   cursor: pointer;
   transition: all 0.14s ease;
+}
+
+.verify-pill.verify-pill-lg {
+  padding: 7px 15px;
+  font-size: 1.06rem;
+  font-weight: 700;
+}
+
+.verify-pill.verify-pill-lg.mono {
+  font-size: 1.06rem;
+  letter-spacing: 0.03em;
 }
 
 .verify-pill:hover {

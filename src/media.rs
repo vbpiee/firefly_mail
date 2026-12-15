@@ -17,6 +17,148 @@ const FORMAT: &str = "ffusb/3.1";
 const CHUNK: usize = 1024 * 1024;
 pub const DEFAULT_USB_PAYLOAD_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_SNAPSHOT_PAYLOAD_BYTES: u64 = 512 * 1024 * 1024;
+pub const DEFAULT_CORE_USB_PAYLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub const MAX_CORE_SNAPSHOT_PAYLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+pub fn max_snapshot_payload_bytes(usb_type: &str) -> u64 {
+    if usb_type == "CORE_NODE" {
+        MAX_CORE_SNAPSHOT_PAYLOAD_BYTES
+    } else {
+        MAX_SNAPSHOT_PAYLOAD_BYTES
+    }
+}
+
+/// Detect the underlying filesystem name (e.g. "exfat", "NTFS", "FAT32") for `path` without extra crates.
+pub fn detect_filesystem_type(path: &Path) -> Option<String> {
+    let mut probe = path;
+    while !probe.exists() {
+        probe = probe.parent()?;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetVolumePathNameW(
+                lpszFileName: *const u16,
+                lpszVolumePathName: *mut u16,
+                cchBufferLength: u32,
+            ) -> i32;
+            fn GetVolumeInformationW(
+                lpRootPathName: *const u16,
+                lpVolumeNameBuffer: *mut u16,
+                nVolumeNameSize: u32,
+                lpVolumeSerialNumber: *mut u32,
+                lpMaximumComponentLength: *mut u32,
+                lpFileSystemFlags: *mut u32,
+                lpFileSystemNameBuffer: *mut u16,
+                nFileSystemNameSize: u32,
+            ) -> i32;
+        }
+        let target = fs::canonicalize(probe).unwrap_or_else(|_| probe.to_path_buf());
+        let mut wide: Vec<u16> = target.as_os_str().encode_wide().collect();
+        wide.push(0);
+        let mut root_buf = [0u16; 512];
+        let root_ok = unsafe {
+            GetVolumePathNameW(wide.as_ptr(), root_buf.as_mut_ptr(), root_buf.len() as u32)
+        };
+        if root_ok == 0 {
+            return None;
+        }
+        let mut fs_buf = [0u16; 128];
+        let info_ok = unsafe {
+            GetVolumeInformationW(
+                root_buf.as_ptr(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                fs_buf.as_mut_ptr(),
+                fs_buf.len() as u32,
+            )
+        };
+        if info_ok == 0 {
+            return None;
+        }
+        let len = fs_buf.iter().position(|&c| c == 0).unwrap_or(fs_buf.len());
+        return Some(String::from_utf16_lossy(&fs_buf[..len]));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::{CStr, CString};
+        use std::os::unix::ffi::OsStrExt;
+        let target = fs::canonicalize(probe).unwrap_or_else(|_| probe.to_path_buf());
+        let c_path = CString::new(target.as_os_str().as_bytes()).ok()?;
+        let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statfs(c_path.as_ptr(), &mut stat) } != 0 {
+            return None;
+        }
+        let fs_type = unsafe { CStr::from_ptr(stat.f_fstypename.as_ptr()) };
+        return Some(fs_type.to_string_lossy().into_owned());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let target = fs::canonicalize(probe).unwrap_or_else(|_| probe.to_path_buf());
+        let target_str = target.to_string_lossy();
+        if let Ok(mounts) = fs::read_to_string("/proc/self/mounts") {
+            let mut best: Option<(usize, String)> = None;
+            for line in mounts.lines() {
+                let mut parts = line.split_whitespace();
+                let _dev = parts.next();
+                let Some(mp_raw) = parts.next() else { continue };
+                let Some(fs_type) = parts.next() else { continue };
+                let mp = mp_raw.replace("\\040", " ");
+                let matched = target_str == mp
+                    || mp == "/"
+                    || (target_str.starts_with(&mp)
+                        && target_str.as_bytes().get(mp.len()) == Some(&b'/'));
+                if matched && best.as_ref().is_none_or(|(len, _)| mp.len() >= *len) {
+                    best = Some((mp.len(), fs_type.to_owned()));
+                }
+            }
+            if let Some((_, fstype)) = best {
+                if fstype != "fuseblk" {
+                    return Some(fstype);
+                }
+            }
+        }
+        let c_path = CString::new(target.as_os_str().as_bytes()).ok()?;
+        let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statfs(c_path.as_ptr(), &mut stat) } == 0 {
+            if stat.f_type == 0x5346_544e {
+                return Some("ntfs".into());
+            }
+            if stat.f_type == 0x2011_BAB0 {
+                return Some("exfat".into());
+            }
+            if stat.f_type == 0x4d44 {
+                return Some("vfat".into());
+            }
+        }
+        return None;
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        let _ = probe;
+        None
+    }
+}
+
+/// Validate filesystem compatibility before initializing a new USB volume.
+pub fn validate_init_filesystem(kind: &str, fs_name: Option<&str>) -> std::result::Result<(), String> {
+    if kind == "CORE_NODE"
+        && fs_name.is_some_and(|name| name.to_ascii_lowercase().contains("ntfs"))
+    {
+        return Err(
+            "检测到当前 U 盘文件系统为 NTFS，macOS 等跨平台设备默认无法写入，不适合作为骨干 U 盘。建议先备份盘内文件并将 U 盘格式化为 exFAT 后再初始化骨干 U 盘。"
+                .into(),
+        );
+    }
+    Ok(())
+}
 type Result<T> = std::result::Result<T, MediaError>;
 #[derive(Debug)]
 pub enum MediaError {
@@ -255,6 +397,23 @@ pub struct Recovered {
     pub snapshot: Snapshot,
     pub read_only: bool,
 }
+#[derive(Debug, Clone)]
+pub struct RecoveredMeta {
+    pub commit: Commit,
+    pub config: UsbConfig,
+    pub config_bytes: Vec<u8>,
+    pub read_only: bool,
+}
+pub struct PreviousMeta<'a> {
+    pub commit: &'a Commit,
+    pub config: &'a UsbConfig,
+    pub config_bytes: &'a [u8],
+    pub users: &'a [Value],
+    pub index: &'a [Value],
+    pub receipts: &'a [Value],
+    pub payload_lens: &'a BTreeMap<String, u64>,
+    pub read_only: bool,
+}
 fn line_key(v: &Value, stream: &str) -> Result<String> {
     let s = match stream {
         "users" => v.get("pk_fp").and_then(Value::as_str),
@@ -369,7 +528,10 @@ fn rows(v: &[Value], name: &str) -> Result<Vec<u8>> {
     }
     Ok(b)
 }
-fn load(root: &Path, c: &Commit) -> Result<Recovered> {
+fn load_verified_streams(
+    root: &Path,
+    c: &Commit,
+) -> Result<(PathBuf, UsbConfig, Vec<u8>, Vec<Value>, Vec<Value>, Vec<Value>)> {
     if c.format != FORMAT || !fp(&c.usb_uuid) || !fp(&c.commit_id) || c.generation == 0 {
         return Err(bad("commit"));
     }
@@ -423,6 +585,73 @@ fn load(root: &Path, c: &Commit) -> Result<Recovered> {
     let receipts = sets.pop().unwrap();
     let index = sets.pop().unwrap();
     let users = sets.pop().unwrap();
+    Ok((dir, config, cb, users, index, receipts))
+}
+fn load_meta(root: &Path, c: &Commit) -> Result<RecoveredMeta> {
+    let (_dir, config, config_bytes, _users, _index, _receipts) = load_verified_streams(root, c)?;
+    Ok(RecoveredMeta {
+        commit: c.clone(),
+        config,
+        config_bytes,
+        read_only: false,
+    })
+}
+fn verify_payload_file_streaming(
+    path: &Path,
+    expected_size: u64,
+    expected_hash: &str,
+) -> Result<u64> {
+    regular(path)?;
+    let mut f = File::open(path)?;
+    let meta_len = f.metadata()?.len();
+    if meta_len > 20 * CHUNK as u64 || meta_len != expected_size {
+        return Err(bad("payload mismatch"));
+    }
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut read_total: u64 = 0;
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        read_total = read_total.checked_add(n as u64).ok_or(bad("payload total"))?;
+        if read_total > 20 * CHUNK as u64 {
+            return Err(bad("file exceeds limit"));
+        }
+        hasher.update(&buf[..n]);
+    }
+    if read_total != expected_size || hex::encode(hasher.finalize()) != expected_hash {
+        return Err(bad("payload mismatch"));
+    }
+    Ok(read_total)
+}
+fn verify_generation_streaming(root: &Path, c: &Commit) -> Result<()> {
+    let (dir, config, _cb, _users, index, _receipts) = load_verified_streams(root, c)?;
+    let max_payload_bytes = max_snapshot_payload_bytes(&config.usb_type);
+    let mut total_payload: u64 = 0;
+    for row in &index {
+        let role = row.get("role").and_then(Value::as_str).ok_or(bad("role"))?;
+        let h = row.get("header").ok_or(bad("header"))?;
+        if row.as_object().map(|o| o.len()) != Some(2) || !matches!(role, "CARRY" | "EVIDENCE") {
+            return Err(bad("index row"));
+        }
+        let id = line_key(row, "index")?;
+        if role == "CARRY" {
+            let expected_size = h.get("payload_size").and_then(Value::as_u64).ok_or(bad("payload mismatch"))?;
+            let expected_hash = h.get("payload_hash").and_then(Value::as_str).ok_or(bad("payload mismatch"))?;
+            let len = verify_payload_file_streaming(&payload_path(&dir, &id)?, expected_size, expected_hash)?;
+            total_payload = total_payload.checked_add(len).ok_or(bad("payload total"))?;
+            if total_payload > max_payload_bytes {
+                return Err(bad("snapshot exceeds implementation limit"));
+            }
+        }
+    }
+    Ok(())
+}
+fn load(root: &Path, c: &Commit) -> Result<Recovered> {
+    let (dir, config, cb, users, index, receipts) = load_verified_streams(root, c)?;
+    let max_payload_bytes = max_snapshot_payload_bytes(&config.usb_type);
     let mut payloads = BTreeMap::new();
     let mut total_payload: u64 = 0;
     for row in &index {
@@ -432,7 +661,7 @@ fn load(root: &Path, c: &Commit) -> Result<Recovered> {
             total_payload = total_payload
                 .checked_add(p.len() as u64)
                 .ok_or(bad("payload total"))?;
-            if total_payload > MAX_SNAPSHOT_PAYLOAD_BYTES {
+            if total_payload > max_payload_bytes {
                 return Err(bad("snapshot exceeds implementation limit"));
             }
             payloads.insert(id, p);
@@ -452,25 +681,36 @@ fn load(root: &Path, c: &Commit) -> Result<Recovered> {
         read_only: false,
     })
 }
-/// Verify the current record; if invalid, use only a fully verified previous record, read-only.
-pub fn recover(root: &Path) -> Result<Recovered> {
+fn recover_with<T>(
+    root: &Path,
+    loader: fn(&Path, &Commit) -> Result<T>,
+    mark_ro: fn(&mut T),
+) -> Result<T> {
     directory(root)?;
     if let Ok(c) =
         read_limited(&root.join("COMMIT.json"), CHUNK as u64).and_then(|b| parse::<Commit>(&b))
     {
-        if let Ok(r) = load(root, &c) {
+        if let Ok(r) = loader(root, &c) {
             return Ok(r);
         }
     }
     if let Ok(c) =
         read_limited(&root.join("COMMIT.prev"), CHUNK as u64).and_then(|b| parse::<Commit>(&b))
     {
-        if let Ok(mut r) = load(root, &c) {
-            r.read_only = true;
+        if let Ok(mut r) = loader(root, &c) {
+            mark_ro(&mut r);
             return Ok(r);
         }
     }
     Err(bad("no verified commit"))
+}
+/// Verify commit/config/metadata headers without loading payload files into RAM.
+pub fn recover_meta(root: &Path) -> Result<RecoveredMeta> {
+    recover_with(root, load_meta, |r| r.read_only = true)
+}
+/// Verify the current record; if invalid, use only a fully verified previous record, read-only.
+pub fn recover(root: &Path) -> Result<Recovered> {
+    recover_with(root, load, |r| r.read_only = true)
 }
 /// Merge authenticated input while preserving every existing record. Conflicting keys stop publication.
 pub fn merge(base: &Snapshot, delta: &Snapshot) -> Result<Snapshot> {
@@ -579,8 +819,12 @@ fn has_receipt_quorum(
 /// A carried payload may be removed only after checking every recipient's signed receipt,
 /// or when evicting under an explicit snapshot payload capacity budget (keeping header/receipts).
 /// Expired/invalid-timestamp entries may only be pruned when `prune_before_now` is trusted.
-fn validate_retention(
-    old: &Snapshot,
+#[allow(clippy::too_many_arguments)]
+fn validate_retention_with_lens(
+    old_users: &[Value],
+    old_index: &[Value],
+    old_receipts: &[Value],
+    old_payload_lens: &BTreeMap<String, u64>,
     new: &Snapshot,
     prune_before_now: Option<u64>,
     payload_budget: Option<u64>,
@@ -611,8 +855,8 @@ fn validate_retention(
         }
     }
     for (name, prior, next) in [
-        ("users", &old.users, &new.users),
-        ("receipts", &old.receipts, &new.receipts),
+        ("users", old_users, &new.users),
+        ("receipts", old_receipts, &new.receipts),
     ] {
         let map: BTreeMap<_, _> = next
             .iter()
@@ -665,7 +909,7 @@ fn validate_retention(
         .iter()
         .map(|v| Ok((line_key(v, "index")?, v)))
         .collect::<Result<_>>()?;
-    for v in &old.index {
+    for v in old_index {
         let id = line_key(v, "index")?;
         let Some(after) = index.get(&id) else {
             if let Some(now) = prune_before_now {
@@ -699,7 +943,7 @@ fn validate_retention(
         }
         let header: crate::protocol::Header =
             serde_json::from_value(v["header"].clone()).map_err(|_| bad("header"))?;
-        let dropped_len = old.payloads.get(&id).map_or(0, |p| p.len() as u64);
+        let dropped_len = old_payload_lens.get(&id).copied().unwrap_or(0);
         let capacity_evicted = payload_budget.is_some_and(|budget| {
             dropped_len > 0 && new_carry_bytes.saturating_add(dropped_len) > budget
         });
@@ -711,6 +955,29 @@ fn validate_retention(
         check_index(v, &new.payloads)?;
     }
     Ok(())
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn validate_retention(
+    old: &Snapshot,
+    new: &Snapshot,
+    prune_before_now: Option<u64>,
+    payload_budget: Option<u64>,
+) -> Result<()> {
+    let old_lens: BTreeMap<String, u64> = old
+        .payloads
+        .iter()
+        .map(|(id, p)| (id.clone(), p.len() as u64))
+        .collect();
+    validate_retention_with_lens(
+        &old.users,
+        &old.index,
+        &old.receipts,
+        &old_lens,
+        new,
+        prune_before_now,
+        payload_budget,
+    )
 }
 
 /// Known configuration revision and digest must be persisted by the caller per usb_uuid.
@@ -766,9 +1033,52 @@ pub fn publish_with_prune<F: Fn() -> bool>(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn publish_with_options<F: Fn() -> bool>(
     root: &Path,
     previous: Option<&Recovered>,
+    initial_or_owner_config: Option<&[u8]>,
+    snapshot: &Snapshot,
+    fully_scanned: bool,
+    owner_unlocked: F,
+    prune_before_now: Option<u64>,
+    payload_budget: Option<u64>,
+) -> Result<Commit> {
+    let old_lens: BTreeMap<String, u64> = previous
+        .map(|p| {
+            p.snapshot
+                .payloads
+                .iter()
+                .map(|(id, bytes)| (id.clone(), bytes.len() as u64))
+                .collect()
+        })
+        .unwrap_or_default();
+    let prev_meta = previous.map(|p| PreviousMeta {
+        commit: &p.commit,
+        config: &p.config,
+        config_bytes: &p.config_bytes,
+        users: &p.snapshot.users,
+        index: &p.snapshot.index,
+        receipts: &p.snapshot.receipts,
+        payload_lens: &old_lens,
+        read_only: p.read_only,
+    });
+    publish_with_previous_meta(
+        root,
+        prev_meta,
+        initial_or_owner_config,
+        snapshot,
+        fully_scanned,
+        owner_unlocked,
+        prune_before_now,
+        payload_budget,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn publish_with_previous_meta<F: Fn() -> bool>(
+    root: &Path,
+    previous: Option<PreviousMeta<'_>>,
     initial_or_owner_config: Option<&[u8]>,
     snapshot: &Snapshot,
     fully_scanned: bool,
@@ -817,19 +1127,19 @@ pub fn publish_with_options<F: Fn() -> bool>(
     if !fully_scanned {
         return Err(MediaError::Incomplete);
     }
-    if previous.is_some_and(|p| p.read_only) {
+    if previous.as_ref().is_some_and(|p| p.read_only) {
         return Err(MediaError::ReadOnly);
     }
-    let config_bytes = match (previous, initial_or_owner_config) {
-        (Some(p), None) => p.config_bytes.clone(),
+    let config_bytes = match (previous.as_ref(), initial_or_owner_config) {
+        (Some(p), None) => p.config_bytes.to_vec(),
         (_, Some(b)) => b.to_vec(),
         _ => return Err(bad("initial config required")),
     };
     let config: UsbConfig = parse(&config_bytes)?;
     config.verify()?;
-    if let Some(p) = previous {
-        let current = recover(root)?;
-        if current.read_only || current.commit != p.commit {
+    if let Some(p) = previous.as_ref() {
+        let current = recover_meta(root)?;
+        if current.read_only || current.commit != *p.commit {
             return Err(MediaError::Conflict);
         }
         if initial_or_owner_config.is_some()
@@ -840,12 +1150,18 @@ pub fn publish_with_options<F: Fn() -> bool>(
         {
             return Err(bad("owner authorization"));
         }
+        validate_retention_with_lens(
+            p.users,
+            p.index,
+            p.receipts,
+            p.payload_lens,
+            snapshot,
+            prune_before_now,
+            payload_budget,
+        )?;
     }
-    if let Some(p) = previous {
-        validate_retention(&p.snapshot, snapshot, prune_before_now, payload_budget)?;
-    }
-    let generation = previous.map_or(1, |p| p.commit.generation + 1);
-    let parent = previous.map(|p| p.commit.commit_id.clone());
+    let generation = previous.as_ref().map_or(1, |p| p.commit.generation + 1);
+    let parent = previous.as_ref().map(|p| p.commit.commit_id.clone());
     // Preserve interrupted candidates without allowing their names to block a retry.
     // A verified previous commit is required before touching an existing artifact.
     let stage = root.join(".staging");
@@ -932,7 +1248,7 @@ pub fn publish_with_options<F: Fn() -> bool>(
         }
         publish_rename(&stage, &next)?;
         sync_dir(root)?;
-        load(root, &c)?;
+        verify_generation_streaming(root, &c)?;
         // Test hook: the marker is deliberately on the same volume; remove it to release.
         if std::env::var_os("FIREFLY_MEDIA_PAUSE_BEFORE_COMMIT").is_some() {
             let marker = root.join(".firefly-ready");
@@ -945,16 +1261,16 @@ pub fn publish_with_options<F: Fn() -> bool>(
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
         }
-        if let Some(p) = previous {
-            let now = recover(root)?;
-            if now.read_only || now.commit != p.commit {
+        if let Some(p) = previous.as_ref() {
+            let now = recover_meta(root)?;
+            if now.read_only || now.commit != *p.commit {
                 return Err(MediaError::Conflict);
             }
             if initial_or_owner_config.is_some() && !owner_unlocked() {
                 return Err(bad("owner session ended"));
             }
             let tmp = root.join("COMMIT.prev.tmp");
-            write(&tmp, &jcs(&p.commit)?)?;
+            write(&tmp, &jcs(p.commit)?)?;
             publish_rename(&tmp, &root.join("COMMIT.prev"))?;
             sync_dir(root)?;
         } else if root.join("COMMIT.json").exists() {
@@ -964,7 +1280,7 @@ pub fn publish_with_options<F: Fn() -> bool>(
         write(&tmp, &jcs(&c)?)?;
         publish_rename(&tmp, &root.join("COMMIT.json"))?;
         sync_dir(root)?;
-        let verified = recover(root)?;
+        let verified = recover_meta(root)?;
         if verified.read_only || verified.commit != c {
             return Err(bad("published commit verification"));
         }
@@ -1308,5 +1624,34 @@ mod tests {
             }
         }
         assert_eq!(lines, vec![b"valid".to_vec()]);
+    }
+    #[test]
+    fn firefly_vs_core_payload_caps_and_recover_meta() {
+        assert_eq!(max_snapshot_payload_bytes("FIREFLY_NODE"), 512 * 1024 * 1024);
+        assert_eq!(max_snapshot_payload_bytes("CORE_NODE"), 2 * 1024 * 1024 * 1024);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let key = SigningKey::from_bytes(&[12; 32]);
+        let cfg = UsbConfig::signed(&key, "CORE_NODE", 1, vec![]).unwrap();
+        let cb = jcs(&cfg).unwrap();
+        let commit = publish(tmp.path(), None, Some(&cb), &Snapshot::default(), true, || true).unwrap();
+        let meta = recover_meta(tmp.path()).unwrap();
+        let full = recover(tmp.path()).unwrap();
+        assert_eq!(meta.commit, commit);
+        assert_eq!(meta.commit, full.commit);
+        assert_eq!(meta.config, full.config);
+        assert!(!meta.read_only);
+    }
+    #[test]
+    fn validate_init_filesystem_rejects_ntfs_only_for_core() {
+        for fs_name in ["NTFS", "ntfs", "ntfs3", "ntfs-3g", "ufsd_NTFS"] {
+            let err = validate_init_filesystem("CORE_NODE", Some(fs_name)).unwrap_err();
+            assert!(err.contains("NTFS") && err.contains("exFAT"));
+            assert!(validate_init_filesystem("FIREFLY_NODE", Some(fs_name)).is_ok());
+        }
+        for ok_fs in ["exFAT", "exfat", "FAT32", "vfat", "msdos", "apfs"] {
+            assert!(validate_init_filesystem("CORE_NODE", Some(ok_fs)).is_ok());
+        }
+        assert!(validate_init_filesystem("CORE_NODE", None).is_ok());
     }
 }

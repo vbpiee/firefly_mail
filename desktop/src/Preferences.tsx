@@ -1,5 +1,22 @@
+import { useState } from 'react';
+import { invoke } from '@tauri-apps/api/core';
+
 export type ThemeMode = 'light' | 'dark';
 export type FontSizeMode = 'small' | 'medium' | 'large' | 'xlarge';
+
+export function passwordStrength(pw: string): { level: 'weak' | 'fair' | 'strong'; label: string; pct: number } {
+  if (!pw || pw.length < 8 || new Set(pw).size < 2) {
+    return { level: 'weak', label: '弱（至少 8 位）', pct: pw ? 30 : 0 };
+  }
+  let score = 1;
+  if (pw.length >= 12) score++;
+  if (/[a-z]/.test(pw) && /[A-Z]/.test(pw)) score++;
+  if (/\d/.test(pw)) score++;
+  if (/[^a-zA-Z0-9\s]/.test(pw)) score++;
+  if (score >= 4) return { level: 'strong', label: '强', pct: 100 };
+  if (score >= 2) return { level: 'fair', label: '中', pct: 66 };
+  return { level: 'weak', label: '弱（建议混合字母、数字或符号）', pct: 35 };
+}
 
 export default function Preferences({
   theme,
@@ -18,6 +35,40 @@ export default function Preferences({
   onChangeFontSize: (size: FontSizeMode) => void;
   onChangeAutoLock: (minutes: number) => void;
 }) {
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [pwBusy, setPwBusy] = useState(false);
+  const [pwError, setPwError] = useState('');
+  const [pwNote, setPwNote] = useState('');
+  const strength = passwordStrength(newPassword);
+
+  async function submitPassword(e: React.FormEvent) {
+    e.preventDefault();
+    setPwError('');
+    setPwNote('');
+    if (newPassword !== confirmPassword) {
+      setPwError('两次输入的新密码不一致');
+      return;
+    }
+    setPwBusy(true);
+    try {
+      await invoke('change_password', {
+        currentPassword,
+        newPassword,
+        confirmation: confirmPassword,
+      });
+      setCurrentPassword('');
+      setNewPassword('');
+      setConfirmPassword('');
+      setPwNote('登录密码已更新，下次解锁本机账号请使用新密码');
+    } catch (err) {
+      setPwError(String(err));
+    } finally {
+      setPwBusy(false);
+    }
+  }
+
   return (
     <div className="page-wrap list-stack" style={{ gap: 16 }}>
       <div className="page-header" style={{ marginBottom: 2 }}>
@@ -81,7 +132,7 @@ export default function Preferences({
         <div className="card-box tinted">
           <div style={{ fontWeight: 600, marginBottom: 4 }}>预览效果 · 萤火家书</div>
           <div className="muted">
-            家里一切安好，东区水站每日 08:00–11:00 正常供水，下周携带萤火盘到社区站同步。
+            家里一切安好，东区水站每日 08:00–11:00 正常供水，下周携带萤火 U 盘到社区站同步。
           </div>
         </div>
       </section>
@@ -106,6 +157,81 @@ export default function Preferences({
             <option value={0}>关闭自动锁屏</option>
           </select>
         </label>
+      </section>
+
+      <section className="card-box">
+        <h3 style={{ marginTop: 0, fontSize: '1.05rem' }}>修改登录密码</h3>
+        <p className="muted" style={{ fontSize: '0.88rem', marginTop: 0 }}>
+          修改密码仅会使用新口令重新封装本账号主密钥（历史邮件与身份密钥无需重加密）。全离线架构下新密码遗失后无法通过外部渠道找回，请务必牢记。
+        </p>
+        <form className="policy" onSubmit={submitPassword}>
+          <label className="full-span">
+            当前密码
+            <input
+              required
+              type="password"
+              value={currentPassword}
+              placeholder="输入当前正在使用的登录密码"
+              onChange={e => {
+                setCurrentPassword(e.target.value);
+                setPwError('');
+                setPwNote('');
+              }}
+            />
+          </label>
+          <label className="full-span">
+            新密码
+            <input
+              required
+              type="password"
+              value={newPassword}
+              placeholder="至少 8 位（建议 ≥ 12 位混合字符）"
+              onChange={e => {
+                setNewPassword(e.target.value);
+                setPwError('');
+                setPwNote('');
+              }}
+            />
+          </label>
+          <div className="pw-meter full-span" style={{ marginTop: 0 }}>
+            <div className="pw-track">
+              <div className={`pw-bar ${strength.level}`} style={{ width: `${strength.pct}%` }} />
+            </div>
+            <div className="pw-meta">
+              <span>新口令强度：{strength.label}</span>
+              <span>离线不可找回</span>
+            </div>
+          </div>
+          <label className="full-span">
+            确认新密码
+            <input
+              required
+              type="password"
+              value={confirmPassword}
+              placeholder="再次输入新密码"
+              onChange={e => {
+                setConfirmPassword(e.target.value);
+                setPwError('');
+                setPwNote('');
+              }}
+            />
+          </label>
+          <div className="full-span">
+            <button type="submit" className="primary" disabled={pwBusy}>
+              更新登录密码
+            </button>
+          </div>
+        </form>
+        {pwError && (
+          <p role="alert" className="error" style={{ marginTop: 10 }}>
+            {pwError}
+          </p>
+        )}
+        {pwNote && (
+          <output role="status" style={{ display: 'block', marginTop: 10 }}>
+            {pwNote}
+          </output>
+        )}
       </section>
 
       <section className="card-box tinted">

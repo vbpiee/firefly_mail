@@ -122,6 +122,25 @@ fn create_account(username: String, password: String, confirmation: String, stat
     Ok(())
 }
 #[tauri::command]
+fn change_password(
+    current_password: String,
+    new_password: String,
+    confirmation: String,
+    state: tauri::State<AppState>,
+) -> Result<(), String> {
+    if new_password != confirmation {
+        return Err("两次输入的新密码不一致".into());
+    }
+    let session_guard = state.session.lock().map_err(|e| e.to_string())?;
+    let session = session_guard.as_ref().ok_or("账号已锁定")?;
+    let node = state.node.lock().map_err(|e| e.to_string())?;
+    match node.change_password(session, &current_password, &new_password) {
+        Ok(()) => Ok(()),
+        Err(NodeError::Authentication) => Err("当前密码不正确".into()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+#[tauri::command]
 fn lock_account(state: tauri::State<AppState>) -> Result<(), String> {
     *state.session.lock().map_err(|e|e.to_string())? = None;
     Ok(())
@@ -208,7 +227,7 @@ fn send_message(sender: String, kind: String, recipient: String, subject: String
     let recipients: Vec<firefly_mail::protocol::PublicIdentity> = match kind.as_str() {
         "PUBLIC" if recipient=="Public" => vec![],
         "DIRECT" if !recipient.trim().is_empty() => recipient.lines().map(str::trim).filter(|s|!s.is_empty()).map(parse_card).collect::<Result<_,_>>()?,
-        _ => return Err("私信须选择收件人，公共邮件须明确发送至 Public".into()),
+        _ => return Err("加密私信须选择收件人，公共邮件须明确发送至 Public".into()),
     };
     for item in &recipients {node.import_identity(item).map_err(|e|e.to_string())?;}
     let mut secret = node.identity_secret(session,&sender).map_err(|e|e.to_string())?;
@@ -232,14 +251,46 @@ fn send_message(sender: String, kind: String, recipient: String, subject: String
 
 #[tauri::command]
 fn usb_inspect(path: String, state: tauri::State<AppState>) -> Result<serde_json::Value,String> {
-    let session=state.session.lock().map_err(|e|e.to_string())?;
-    session.as_ref().ok_or("账号已锁定")?;
-    let found=firefly_mail::media::recover(std::path::Path::new(&path)).map_err(|e|e.to_string())?;
+    let session_guard = state.session.lock().map_err(|e|e.to_string())?;
+    let session = session_guard.as_ref().ok_or("账号已锁定")?;
+    let found = firefly_mail::media::recover_meta(std::path::Path::new(&path)).map_err(|e|e.to_string())?;
     let node = state.node.lock().map_err(|e|e.to_string())?;
-    if !found.read_only {node.remember_volume(&found).map_err(|e|e.to_string())?;}
-    let owner = node.usb_owner_secret(session.as_ref().ok_or("账号已锁定")?, &found.config.usb_uuid).map(zeroize::Zeroizing::new).is_ok();
+    if !found.read_only {
+        node.remember_volume_meta(&found.commit, &found.config, &found.config_bytes).map_err(|e|e.to_string())?;
+    }
+    let owner = node.usb_owner_secret(session, &found.config.usb_uuid).map(zeroize::Zeroizing::new).is_ok();
+    let local_owned = if found.config.usb_type == "FIREFLY_NODE" {
+        node.is_local_owned_usb(&found.config.usb_uuid).map_err(|e| e.to_string())?
+    } else {
+        false
+    };
+    let delegated_candidates: Vec<serde_json::Value> = if owner && found.config.usb_type == "FIREFLY_NODE" {
+        node.verified_usb_delegations(session, &found.config.usb_uuid)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|(identity, account)| serde_json::json!({ "identity": identity, "account": account }))
+            .collect()
+    } else {
+        vec![]
+    };
+    let my_delegated: Vec<String> = if !owner && local_owned && found.config.usb_type == "FIREFLY_NODE" {
+        node.account_usb_delegations(session, &found.config.usb_uuid).map_err(|e| e.to_string())?
+    } else {
+        vec![]
+    };
     let free_bytes = firefly_mail::media::available_space(std::path::Path::new(&path)).ok();
-    Ok(serde_json::json!({"owner":owner,"type":found.config.usb_type,"uuid":found.config.usb_uuid,"bound":found.config.bound_mail_fps,"generation":found.commit.generation,"read_only":found.read_only,"free_bytes":free_bytes}))
+    Ok(serde_json::json!({
+        "owner": owner,
+        "local_owned": local_owned,
+        "type": found.config.usb_type,
+        "uuid": found.config.usb_uuid,
+        "bound": found.config.bound_mail_fps,
+        "delegated_candidates": delegated_candidates,
+        "my_delegated": my_delegated,
+        "generation": found.commit.generation,
+        "read_only": found.read_only,
+        "free_bytes": free_bytes
+    }))
 }
 #[tauri::command]
 async fn usb_receive(
@@ -256,25 +307,28 @@ async fn usb_receive(
         let session = session.as_ref().ok_or("账号已锁定")?;
         let node = node_arc.lock().map_err(|e| e.to_string())?;
         let path = std::path::Path::new(&path);
-        let found = firefly_mail::media::recover(path).map_err(|e| e.to_string())?;
+        let meta = firefly_mail::media::recover_meta(path).map_err(|e| e.to_string())?;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(|e| e.to_string())?
             .as_secs();
-        node.check_volume_access(session, &found.config)
+        node.check_volume_access(session, &meta.config)
             .map_err(|e| e.to_string())?;
-        if uuid.as_ref().is_some_and(|id| id != &found.config.usb_uuid) {
+        if uuid.as_ref().is_some_and(|id| id != &meta.config.usb_uuid) {
             return Err("U 盘已更换，请重新选择".into());
         }
-        node.remember_volume(&found).map_err(|e| e.to_string())?;
+        node.remember_volume_meta(&meta.commit, &meta.config, &meta.config_bytes)
+            .map_err(|e| e.to_string())?;
         emit_usb_progress(&window, 30, "扫描并验证 U 盘索引批次…");
         if !node
-            .scan_next_batch(path, &found.commit)
+            .scan_next_batch(path, &meta.commit)
             .map_err(|e| e.to_string())?
         {
             emit_usb_progress(&window, 45, "单批索引较大，等待继续同步剩余批次…");
             return Ok("请继续同步剩余批次".into());
         }
+        emit_usb_progress(&window, 50, "校验并加载 U 盘邮件载荷…");
+        let found = firefly_mail::media::recover(path).map_err(|e| e.to_string())?;
         emit_usb_progress(&window, 55, "执行准入检查并写入节点中转池…");
         let core = node.node_role().map_err(|e| e.to_string())? == "CORE_NODE";
         let report = node
@@ -340,16 +394,17 @@ async fn usb_sync(
             .map_err(|e| e.to_string())?
             .as_secs();
         let path_ref = std::path::Path::new(&path);
-        let found = firefly_mail::media::recover(path_ref).map_err(|e| e.to_string())?;
-        node.check_volume_access(session, &found.config)
+        let meta = firefly_mail::media::recover_meta(path_ref).map_err(|e| e.to_string())?;
+        node.check_volume_access(session, &meta.config)
             .map_err(|e| e.to_string())?;
-        if uuid.as_ref().is_some_and(|id| id != &found.config.usb_uuid) {
+        if uuid.as_ref().is_some_and(|id| id != &meta.config.usb_uuid) {
             return Err("U 盘已更换，请重新选择".into());
         }
-        node.remember_volume(&found).map_err(|e| e.to_string())?;
+        node.remember_volume_meta(&meta.commit, &meta.config, &meta.config_bytes)
+            .map_err(|e| e.to_string())?;
         emit_usb_progress(&window, 20, "扫描 U 盘待导入索引…");
         if !node
-            .scan_next_batch(path_ref, &found.commit)
+            .scan_next_batch(path_ref, &meta.commit)
             .map_err(|e| e.to_string())?
         {
             emit_usb_progress(&window, 35, "单批索引较大，等待继续同步剩余批次…");
@@ -377,10 +432,10 @@ async fn usb_sync(
 fn authorize_core(path:String,state:tauri::State<AppState>)->Result<String,String> {
     let session=state.session.lock().map_err(|e|e.to_string())?;
     let node=state.node.lock().map_err(|e|e.to_string())?;
-    let config=firefly_mail::media::recover(std::path::Path::new(&path)).map_err(|e|e.to_string())?.config;
-    if config.usb_type!="CORE_NODE" {return Err("该盘不是骨干盘".into())}
+    let config=firefly_mail::media::recover_meta(std::path::Path::new(&path)).map_err(|e|e.to_string())?.config;
+    if config.usb_type!="CORE_NODE" {return Err("该盘不是骨干 U 盘".into())}
     node.authorize_core(session.as_ref().ok_or("账号已锁定")?,&config.usb_uuid).map_err(|e|e.to_string())?;
-    Ok(format!("已授权骨干盘 {}",config.usb_uuid))
+    Ok(format!("已授权骨干 U 盘 {}",config.usb_uuid))
 }
 
 #[tauri::command]
@@ -483,7 +538,7 @@ fn main() {
         ;
     macro_rules! commands {
         ($($extra:path),*) => {
-            tauri::generate_handler![mailbox::import_contact, mailbox::delete_contact, mailbox::unverify_contact, mailbox::contact_verify_history, mailbox::mark_read, mailbox::folder_counts, mailbox::export_mnemonic, mailbox::mark_backed_up, mailbox::export_ffkey, mailbox::restore_mnemonic, mailbox::restore_ffkey, mailbox::delete_identity, mailbox::identity_settings, mailbox::set_identity_active, mailbox::contact_list, mailbox::save_contact, mailbox::decode_card, mailbox::draft_list, mailbox::save_draft, mailbox::delete_draft, mailbox::delete_mail, usb::export_distribution, usb::choose_folder, usb::usb_location, usb::usb_init, usb::usb_bind, accounts, login_lock_remaining, login, create_account, lock_account, get_ui_prefs, save_display_prefs, save_auto_lock, archives, identities, new_identity, send_message, usb_inspect, usb_receive, reports, admin_status, usb_sync, authorize_core, set_role, get_role, get_policy, save_policy, managed_accounts, set_account_admin, $($extra),*]
+            tauri::generate_handler![mailbox::import_contact, mailbox::delete_contact, mailbox::unverify_contact, mailbox::contact_verify_history, mailbox::mark_read, mailbox::folder_counts, mailbox::export_mnemonic, mailbox::mark_backed_up, mailbox::export_ffkey, mailbox::restore_mnemonic, mailbox::restore_ffkey, mailbox::delete_identity, mailbox::identity_settings, mailbox::set_identity_active, mailbox::contact_list, mailbox::save_contact, mailbox::decode_card, mailbox::draft_list, mailbox::save_draft, mailbox::delete_draft, mailbox::delete_mail, usb::export_distribution, usb::choose_folder, usb::usb_location, usb::usb_init, usb::usb_bind, usb::usb_delegate, accounts, login_lock_remaining, login, create_account, change_password, lock_account, get_ui_prefs, save_display_prefs, save_auto_lock, archives, identities, new_identity, send_message, usb_inspect, usb_receive, reports, admin_status, usb_sync, authorize_core, set_role, get_role, get_policy, save_policy, managed_accounts, set_account_admin, $($extra),*]
         }
     }
     #[cfg(feature = "gui-acceptance")]

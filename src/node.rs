@@ -219,7 +219,9 @@ INSERT OR IGNORE INTO initial_admin SELECT 1,account_id FROM local_accounts ORDE
 INSERT OR IGNORE INTO desktop_admin SELECT account_id FROM initial_admin;
 CREATE TABLE IF NOT EXISTS desktop_reports(account_id TEXT NOT NULL, at_time INTEGER NOT NULL, note TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS owned_usb(usb_uuid TEXT PRIMARY KEY, account_id TEXT NOT NULL REFERENCES local_accounts(account_id), wrapped_owner_sk BLOB NOT NULL, UNIQUE(usb_uuid,account_id));
-CREATE TABLE IF NOT EXISTS usb_members(usb_uuid TEXT NOT NULL, account_id TEXT NOT NULL, pk_fp TEXT NOT NULL, PRIMARY KEY(usb_uuid,pk_fp), FOREIGN KEY(usb_uuid,account_id) REFERENCES owned_usb(usb_uuid,account_id), FOREIGN KEY(account_id,pk_fp) REFERENCES identities(account_id,pk_fp));
+CREATE TABLE IF NOT EXISTS usb_members(usb_uuid TEXT NOT NULL, account_id TEXT NOT NULL, pk_fp TEXT NOT NULL, PRIMARY KEY(usb_uuid,pk_fp), FOREIGN KEY(usb_uuid,account_id) REFERENCES owned_usb(usb_uuid,account_id), FOREIGN KEY(pk_fp) REFERENCES identities(pk_fp) ON DELETE CASCADE);
+CREATE TABLE IF NOT EXISTS usb_delegations(usb_uuid TEXT NOT NULL, pk_fp TEXT NOT NULL, account_id TEXT NOT NULL, signature BLOB NOT NULL, granted_at INTEGER NOT NULL, PRIMARY KEY(usb_uuid,pk_fp), FOREIGN KEY(account_id,pk_fp) REFERENCES identities(account_id,pk_fp) ON DELETE CASCADE);
+CREATE TABLE IF NOT EXISTS core_dispatch_history(mail_id TEXT PRIMARY KEY REFERENCES relay(mail_id) ON DELETE CASCADE, push_count INTEGER NOT NULL DEFAULT 0, last_pushed_at INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS account_read_state(account_id TEXT NOT NULL, mail_id TEXT NOT NULL, owner_fp TEXT NOT NULL, origin TEXT NOT NULL, PRIMARY KEY(account_id,mail_id,owner_fp,origin));
 CREATE TABLE IF NOT EXISTS identity_backups(account_id TEXT NOT NULL, pk_fp TEXT NOT NULL, encrypted_seed BLOB, backed_up INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(account_id,pk_fp), FOREIGN KEY(account_id,pk_fp) REFERENCES identities(account_id,pk_fp) ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS contact_verification_history(id INTEGER PRIMARY KEY AUTOINCREMENT, account_id TEXT NOT NULL, fp TEXT NOT NULL, action TEXT NOT NULL, method TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', at_time INTEGER NOT NULL);
@@ -240,6 +242,23 @@ CREATE TABLE IF NOT EXISTS account_kdf_params(account_id TEXT PRIMARY KEY REFERE
                  INSERT INTO local_delivery_v2 SELECT mail_id,receiver_fp,header_hash,expires_at,confirmed_at,state FROM local_delivery;
                  DROP TABLE local_delivery;
                  ALTER TABLE local_delivery_v2 RENAME TO local_delivery;",
+            )?;
+            tx.commit()?;
+        }
+        let usb_members_ddl: Option<String> = db
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='usb_members'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if usb_members_ddl.is_some_and(|sql| sql.contains("REFERENCES identities(account_id,pk_fp)")) {
+            let tx = db.unchecked_transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE usb_members_v2(usb_uuid TEXT NOT NULL, account_id TEXT NOT NULL, pk_fp TEXT NOT NULL, PRIMARY KEY(usb_uuid,pk_fp), FOREIGN KEY(usb_uuid,account_id) REFERENCES owned_usb(usb_uuid,account_id), FOREIGN KEY(pk_fp) REFERENCES identities(pk_fp) ON DELETE CASCADE);
+                 INSERT INTO usb_members_v2 SELECT usb_uuid,account_id,pk_fp FROM usb_members;
+                 DROP TABLE usb_members;
+                 ALTER TABLE usb_members_v2 RENAME TO usb_members;",
             )?;
             tx.commit()?;
         }
@@ -350,6 +369,88 @@ CREATE TABLE IF NOT EXISTS account_kdf_params(account_id TEXT PRIMARY KEY REFERE
             }
         }
         Ok(Session { account_id, master })
+    }
+
+    /// Re-wrap the existing account master key with a new login password without touching encrypted mail/identity data.
+    pub fn change_password(
+        &self,
+        session: &Session,
+        current_password: &str,
+        new_password: &str,
+    ) -> Result<()> {
+        let row: Option<(String, String, Vec<u8>, Vec<u8>)> = self
+            .db
+            .query_row(
+                "SELECT username,password_hash,kdf_salt,wrapped_master_key FROM local_accounts WHERE account_id=?1",
+                [&session.account_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((username, hash, salt, wrapped)) = row else {
+            return Err(NodeError::Authentication);
+        };
+        let parsed = PasswordHash::new(&hash).map_err(|_| NodeError::Authentication)?;
+        Argon2::default()
+            .verify_password(current_password.as_bytes(), &parsed)
+            .map_err(|_| NodeError::Authentication)?;
+        let kdf: Option<(u32, u32, u32)> = self
+            .db
+            .query_row(
+                "SELECT m_cost,t_cost,p_cost FROM account_kdf_params WHERE account_id=?1",
+                [&session.account_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let mut old_key = account_password_key(current_password, &salt, kdf)?;
+        let decrypted = unseal(&old_key, &wrapped);
+        old_key.zeroize();
+        let mut bytes = decrypted.map_err(|_| NodeError::Authentication)?;
+        let matches_master = bytes.as_slice() == session.master.as_slice();
+        bytes.zeroize();
+        if !matches_master {
+            return Err(NodeError::Authentication);
+        }
+        if new_password == current_password {
+            return Err(NodeError::Invalid("新密码不能与当前密码相同".into()));
+        }
+        validate_new_password(&username, new_password)?;
+        let strong = strong_argon2()?;
+        let new_salt_str = SaltString::generate(&mut OsRng);
+        let new_hash = strong
+            .hash_password(new_password.as_bytes(), &new_salt_str)
+            .map_err(|_| NodeError::Crypto)?
+            .to_string();
+        let mut new_kdf_salt = [0u8; 16];
+        AeadRng.fill_bytes(&mut new_kdf_salt);
+        let mut new_wrap = account_password_key(
+            new_password,
+            &new_kdf_salt,
+            Some((STRONG_ARGON2_M_KIB, STRONG_ARGON2_T, STRONG_ARGON2_P)),
+        )?;
+        let new_wrapped = seal(&new_wrap, &session.master);
+        new_wrap.zeroize();
+        let new_wrapped = new_wrapped?;
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute(
+            "UPDATE local_accounts SET password_hash=?1,kdf_salt=?2,wrapped_master_key=?3 WHERE account_id=?4",
+            params![
+                new_hash,
+                new_kdf_salt.as_slice(),
+                new_wrapped,
+                session.account_id
+            ],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO account_kdf_params VALUES(?1,?2,?3,?4)",
+            params![
+                session.account_id,
+                STRONG_ARGON2_M_KIB,
+                STRONG_ARGON2_T,
+                STRONG_ARGON2_P
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Return active brute-force cooldown remaining in seconds, clamping rollback anomalies.
@@ -595,6 +696,157 @@ impl Node {
         )?;
         session.decrypt(&enc)
     }
+    fn usb_delegation_msg(uuid: &str, fp: &str) -> Vec<u8> {
+        let mut msg = b"FF_USB_DELEGATE31\0".to_vec();
+        msg.extend(uuid.as_bytes());
+        msg.push(0);
+        msg.extend(fp.as_bytes());
+        msg
+    }
+    fn verify_usb_delegation(id: &PublicIdentity, uuid: &str, sig: &[u8]) -> bool {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+        use ed25519_dalek::{Signature, VerifyingKey};
+        let Ok(pk_vec) = URL_SAFE_NO_PAD.decode(&id.ed25519_pk) else {
+            return false;
+        };
+        let Ok(pk_bytes): std::result::Result<[u8; 32], _> = pk_vec.try_into() else {
+            return false;
+        };
+        let Ok(vk) = VerifyingKey::from_bytes(&pk_bytes) else {
+            return false;
+        };
+        let Ok(sig) = Signature::from_slice(sig) else {
+            return false;
+        };
+        vk.verify_strict(&Self::usb_delegation_msg(uuid, &id.pk_fp), &sig)
+            .is_ok()
+    }
+    pub fn is_local_owned_usb(&self, uuid: &str) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM owned_usb WHERE usb_uuid=?1)",
+            [uuid],
+            |r| r.get(0),
+        )?)
+    }
+    pub fn grant_usb_delegation(
+        &self,
+        session: &Session,
+        uuid: &str,
+        fp: &str,
+        now: u64,
+    ) -> Result<()> {
+        use ed25519_dalek::{Signer, SigningKey};
+        let usb_owner: Option<String> = self
+            .db
+            .query_row(
+                "SELECT account_id FROM owned_usb WHERE usb_uuid=?1",
+                [uuid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(owner) = usb_owner else {
+            return Err(NodeError::Invalid("仅同机账号创建的萤火 U 盘支持代收发授权".into()));
+        };
+        if owner == session.account_id {
+            return Err(NodeError::Invalid("归属账号请直接勾选本账号身份并保存绑定".into()));
+        }
+        let active: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM identities WHERE account_id=?1 AND pk_fp=?2 AND active=1)",
+            params![session.account_id, fp],
+            |r| r.get(0),
+        )?;
+        if !active {
+            return Err(NodeError::Invalid("只能授权本账号当前已启用的身份".into()));
+        }
+        let mut secret = self.identity_secret(session, fp)?;
+        let ed_bytes: [u8; 32] = secret
+            .get(..32)
+            .ok_or(NodeError::Crypto)?
+            .try_into()
+            .map_err(|_| NodeError::Crypto)?;
+        let signing = SigningKey::from_bytes(&ed_bytes);
+        secret.zeroize();
+        let sig = signing.sign(&Self::usb_delegation_msg(uuid, fp)).to_bytes();
+        self.db.execute(
+            "INSERT OR REPLACE INTO usb_delegations(usb_uuid,pk_fp,account_id,signature,granted_at) VALUES(?1,?2,?3,?4,?5)",
+            params![uuid, fp, session.account_id, sig.as_slice(), now],
+        )?;
+        Ok(())
+    }
+    pub fn revoke_usb_delegation(&self, session: &Session, uuid: &str, fp: &str) -> Result<()> {
+        self.db.execute(
+            "DELETE FROM usb_delegations WHERE usb_uuid=?1 AND pk_fp=?2 AND account_id=?3",
+            params![uuid, fp, session.account_id],
+        )?;
+        Ok(())
+    }
+    pub fn account_usb_delegations(&self, session: &Session, uuid: &str) -> Result<Vec<String>> {
+        let mut stmt = self.db.prepare(
+            "SELECT d.pk_fp,i.public_json,d.signature
+             FROM usb_delegations d
+             JOIN identities i ON i.account_id=d.account_id AND i.pk_fp=d.pk_fp
+             WHERE d.usb_uuid=?1 AND d.account_id=?2 AND i.active=1
+             ORDER BY d.pk_fp",
+        )?;
+        let rows = stmt
+            .query_map(params![uuid, session.account_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut out = Vec::new();
+        for (fp, pub_raw, sig) in rows {
+            if let Ok(id) = serde_json::from_slice::<PublicIdentity>(&pub_raw) {
+                if Self::verify_usb_delegation(&id, uuid, &sig) {
+                    out.push(fp);
+                }
+            }
+        }
+        Ok(out)
+    }
+    pub fn verified_usb_delegations(
+        &self,
+        session: &Session,
+        uuid: &str,
+    ) -> Result<Vec<(PublicIdentity, String)>> {
+        let owns: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM owned_usb WHERE usb_uuid=?1 AND account_id=?2)",
+            params![uuid, session.account_id],
+            |r| r.get(0),
+        )?;
+        if !owns {
+            return Err(NodeError::Authentication);
+        }
+        let mut stmt = self.db.prepare(
+            "SELECT i.public_json,d.signature,la.username
+             FROM usb_delegations d
+             JOIN identities i ON i.account_id=d.account_id AND i.pk_fp=d.pk_fp
+             JOIN local_accounts la ON la.account_id=d.account_id
+             WHERE d.usb_uuid=?1 AND d.account_id!=?2 AND i.active=1
+             ORDER BY d.granted_at ASC, d.pk_fp ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![uuid, session.account_id], |r| {
+                Ok((
+                    r.get::<_, Vec<u8>>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut out = Vec::new();
+        for (pub_raw, sig, username) in rows {
+            if let Ok(id) = serde_json::from_slice::<PublicIdentity>(&pub_raw) {
+                if Self::verify_usb_delegation(&id, uuid, &sig) {
+                    out.push((id, username));
+                }
+            }
+        }
+        Ok(out)
+    }
     pub fn set_usb_members(&self, session: &Session, uuid: &str, members: &[String]) -> Result<()> {
         let tx = self.db.unchecked_transaction()?;
         let owns: bool = tx.query_row(
@@ -610,10 +862,33 @@ impl Node {
             params![uuid, session.account_id],
         )?;
         for fp in members {
-            let active:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM identities WHERE account_id=?1 AND pk_fp=?2 AND active=1)",params![session.account_id,fp],|r|r.get(0))?;
-            if !active {
+            let own_active: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM identities WHERE account_id=?1 AND pk_fp=?2 AND active=1)",
+                params![session.account_id, fp],
+                |r| r.get(0),
+            )?;
+            let delegated_ok = if own_active {
+                true
+            } else {
+                let row: Option<(Vec<u8>, Vec<u8>)> = tx
+                    .query_row(
+                        "SELECT i.public_json,d.signature
+                         FROM usb_delegations d
+                         JOIN identities i ON i.account_id=d.account_id AND i.pk_fp=d.pk_fp
+                         WHERE d.usb_uuid=?1 AND d.pk_fp=?2 AND d.account_id!=?3 AND i.active=1",
+                        params![uuid, fp, session.account_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                row.is_some_and(|(pub_raw, sig)| {
+                    serde_json::from_slice::<PublicIdentity>(&pub_raw)
+                        .ok()
+                        .is_some_and(|id| Self::verify_usb_delegation(&id, uuid, &sig))
+                })
+            };
+            if !delegated_ok {
                 return Err(NodeError::Invalid(
-                    "USB member is not an active identity of this account".into(),
+                    "USB member is not an active identity of this account or a verified local delegation".into(),
                 ));
             }
             tx.execute(
@@ -1222,6 +1497,10 @@ impl Node {
             "DELETE FROM receipts WHERE mail_id NOT IN (SELECT mail_id FROM relay)",
             [],
         )?;
+        tx.execute(
+            "DELETE FROM core_dispatch_history WHERE mail_id NOT IN (SELECT mail_id FROM relay)",
+            [],
+        )?;
         tx.execute("DELETE FROM pending_receipts WHERE deadline<?1", [now])?;
         tx.execute("DELETE FROM admission_batches WHERE deadline<?1", [now])?;
         tx.commit()?;
@@ -1660,7 +1939,7 @@ impl Node {
             anyhow::ensure!(self.is_admin(session)?, "需要管理员账号");
             self.db.execute_batch("CREATE TABLE IF NOT EXISTS desktop_core(usb_uuid TEXT PRIMARY KEY);")?;
             let authorized: bool = self.db.query_row("SELECT EXISTS(SELECT 1 FROM desktop_core WHERE usb_uuid=?1)", [&config.usb_uuid], |r| r.get(0))?;
-            anyhow::ensure!(authorized, "骨干盘尚未授权");
+            anyhow::ensure!(authorized, "骨干 U 盘尚未授权");
         }
         Ok(())
     }
@@ -1725,20 +2004,35 @@ impl Node {
         }
         on_progress(72, "合并待发邮件并按容量预算筛选/清理…");
         let policy = AdmissionPolicy::load(&self.db)?;
+        let usb_is_core = old.config.usb_type == "CORE_NODE";
+        let configured_budget = if usb_is_core {
+            policy.core_usb_payload_bytes
+        } else {
+            policy.usb_payload_bytes
+        };
+        let hard_cap = media::max_snapshot_payload_bytes(&old.config.usb_type);
         let free_bytes = media::available_space(path)
-            .unwrap_or_else(|_| policy.usb_payload_bytes.saturating_mul(2));
+            .unwrap_or_else(|_| configured_budget.saturating_mul(2));
         let disk_budget = if free_bytes >= 16 * 1024 * 1024 {
             free_bytes - 16 * 1024 * 1024
         } else {
             free_bytes.saturating_sub(4 * 1024 * 1024)
         };
-        let effective_budget = policy
-            .usb_payload_bytes
-            .min(media::MAX_SNAPSHOT_PAYLOAD_BYTES)
-            .min(disk_budget);
-        let usb_is_core = old.config.usb_type == "CORE_NODE";
+        let effective_budget = configured_budget.min(hard_cap).min(disk_budget);
 
-        let mut merged = old.snapshot.clone();
+        let old_commit = old.commit;
+        let old_config = old.config;
+        let old_config_bytes = old.config_bytes;
+        let old_users = old.snapshot.users.clone();
+        let old_index = old.snapshot.index.clone();
+        let old_receipts = old.snapshot.receipts.clone();
+        let old_payload_lens: std::collections::BTreeMap<String, u64> = old
+            .snapshot
+            .payloads
+            .iter()
+            .map(|(k, v)| (k.clone(), v.len() as u64))
+            .collect();
+        let mut merged = old.snapshot;
         let mut existing_user_fps = std::collections::BTreeSet::new();
         let mut identities: std::collections::BTreeMap<String, PublicIdentity> =
             std::collections::BTreeMap::new();
@@ -1784,10 +2078,10 @@ impl Node {
                 };
                 let eligible = usb_is_core
                     || h.recipient_type == "PUBLIC"
-                    || old.config.bound_mail_fps.contains(&h.sender_fp)
+                    || old_config.bound_mail_fps.contains(&h.sender_fp)
                     || h.recipient_fps
                         .iter()
-                        .any(|fp| old.config.bound_mail_fps.contains(fp));
+                        .any(|fp| old_config.bound_mail_fps.contains(fp));
                 if !eligible {
                     continue;
                 }
@@ -1960,7 +2254,25 @@ impl Node {
             size: u64,
             from_relay: bool,
             tier: u8,
+            push_count: u64,
+            last_pushed_at: u64,
         }
+        let dispatch_hist: std::collections::HashMap<String, (u64, u64)> = if usb_is_core {
+            let mut s = self
+                .db
+                .prepare("SELECT mail_id, push_count, last_pushed_at FROM core_dispatch_history")?;
+            let rows = s
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        (r.get::<_, u64>(1)?, r.get::<_, u64>(2)?),
+                    ))
+                })?
+                .collect::<std::result::Result<std::collections::HashMap<_, _>, _>>()?;
+            rows
+        } else {
+            std::collections::HashMap::new()
+        };
         let active_local: std::collections::HashSet<String> = {
             let mut s = self.db.prepare("SELECT pk_fp FROM identities WHERE active=1")?;
             let out = s
@@ -1987,7 +2299,7 @@ impl Node {
             out
         };
         let bound_fps: std::collections::HashSet<String> =
-            old.config.bound_mail_fps.iter().cloned().collect();
+            old_config.bound_mail_fps.iter().cloned().collect();
         let score_tier = |h: &Header| -> u8 {
             if active_local.contains(&h.sender_fp)
                 || h.recipient_fps.iter().any(|fp| active_local.contains(fp))
@@ -2019,11 +2331,14 @@ impl Node {
                         .get(&h.mail_id)
                         .map_or(h.payload_size, |p| p.len() as u64);
                     seen_candidates.insert(h.mail_id.clone());
+                    let &(push_count, last_pushed_at) = dispatch_hist.get(&h.mail_id).unwrap_or(&(0, 0));
                     candidates.push(CarryCandidate {
                         tier: score_tier(&h),
                         header: h,
                         size,
                         from_relay: false,
+                        push_count,
+                        last_pushed_at,
                     });
                 }
             }
@@ -2056,11 +2371,15 @@ impl Node {
                                 });
                         if !already_quorum {
                             seen_candidates.insert(entry.header.mail_id.clone());
+                            let &(push_count, last_pushed_at) =
+                                dispatch_hist.get(&entry.header.mail_id).unwrap_or(&(0, 0));
                             candidates.push(CarryCandidate {
                                 tier: score_tier(&entry.header),
                                 header: entry.header.clone(),
                                 size,
                                 from_relay: true,
+                                push_count,
+                                last_pushed_at,
                             });
                         }
                     }
@@ -2068,10 +2387,25 @@ impl Node {
             }
         }
 
-        // Highest priority first: trust tier -> URGENT -> DIRECT -> newer created_at -> smaller payload -> mail_id.
+        let total_candidate_bytes: u64 = candidates
+            .iter()
+            .fold(0u64, |acc, c| acc.saturating_add(c.size));
+        let use_round_robin = usb_is_core && total_candidate_bytes > effective_budget;
+
+        // Highest priority first:
+        // trust tier -> (when core exceeds budget: fewer core dispatches & oldest dispatch first) -> URGENT -> DIRECT -> newer created_at -> smaller payload -> mail_id.
         candidates.sort_by(|a, b| {
             b.tier
                 .cmp(&a.tier)
+                .then_with(|| {
+                    if use_round_robin {
+                        a.push_count
+                            .cmp(&b.push_count)
+                            .then_with(|| a.last_pushed_at.cmp(&b.last_pushed_at))
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                })
                 .then_with(|| (b.header.priority == "URGENT").cmp(&(a.header.priority == "URGENT")))
                 .then_with(|| {
                     (b.header.recipient_type == "DIRECT").cmp(&(a.header.recipient_type == "DIRECT"))
@@ -2184,9 +2518,18 @@ impl Node {
         let sent = sent_ids.len();
 
         on_progress(88, "原子写入新一代 U 盘快照…");
-        let commit = media::publish_with_options(
+        let commit = media::publish_with_previous_meta(
             path,
-            Some(&old),
+            Some(media::PreviousMeta {
+                commit: &old_commit,
+                config: &old_config,
+                config_bytes: &old_config_bytes,
+                users: &old_users,
+                index: &old_index,
+                receipts: &old_receipts,
+                payload_lens: &old_payload_lens,
+                read_only: false,
+            }),
             None,
             &merged,
             true,
@@ -2200,10 +2543,18 @@ impl Node {
                 continue;
             }
             let header: Header = serde_json::from_value(row["header"].clone())?;
+            if usb_is_core {
+                tx.execute(
+                    "INSERT INTO core_dispatch_history(mail_id, push_count, last_pushed_at)
+                     SELECT ?1, 1, ?2 WHERE EXISTS(SELECT 1 FROM relay WHERE mail_id=?1)
+                     ON CONFLICT(mail_id) DO UPDATE SET push_count = push_count + 1, last_pushed_at = excluded.last_pushed_at",
+                    params![header.mail_id, now],
+                )?;
+            }
             for fp in &header.recipient_fps {
-                if old.config.usb_type == "CORE_NODE"
-                    || old.config.bound_mail_fps.contains(&header.sender_fp)
-                    || old.config.bound_mail_fps.contains(fp)
+                if old_config.usb_type == "CORE_NODE"
+                    || old_config.bound_mail_fps.contains(&header.sender_fp)
+                    || old_config.bound_mail_fps.contains(fp)
                 {
                     tx.execute(
                         "INSERT OR IGNORE INTO usb_written VALUES(?1,?2)",
@@ -2228,7 +2579,7 @@ impl Node {
             now,
             &format!(
                 "U盘 {} 第 {} 代，{admission}，发送 {} 封，接收 {} 封{prune_note}{defer_note}",
-                old.config.usb_uuid, commit.generation, sent, count
+                old_config.usb_uuid, commit.generation, sent, count
             ),
         )?;
         on_progress(100, "双向同步完成");
@@ -2915,6 +3266,7 @@ mod rc1_regression_tests {
         policy.cold_limit = 50;
         policy.pool_bytes = 600 * 1024 * 1024;
         policy.untrusted_pool_bytes = 600 * 1024 * 1024;
+        policy.core_usb_payload_bytes = 256 * 1024 * 1024;
         core_node.save_policy(&admin, &policy)?;
 
         // Check free disk space in temp dir; skip only if test volume has < 350 MiB free.
@@ -2982,8 +3334,8 @@ mod rc1_regression_tests {
         assert!(usb.path().join("gen_000002").exists());
         assert!(usb.path().join("gen_000003").exists());
 
-        // Raise usb_payload_bytes to 300 MiB -> previously deferred/evicted mails re-hydrate above 256 MiB and load cleanly!
-        policy.usb_payload_bytes = 300 * 1024 * 1024;
+        // Raise core_usb_payload_bytes to 300 MiB -> previously deferred/evicted mails re-hydrate above 256 MiB and load cleanly!
+        policy.core_usb_payload_bytes = 300 * 1024 * 1024;
         core_node.save_policy(&admin, &policy)?;
         let s3 = core_node.sync_volume_detailed(&admin, usb.path(), ts + 202)?;
         assert_eq!(s3.generation, 4);
@@ -3185,6 +3537,264 @@ mod rc1_regression_tests {
         let alt_ed = ed25519_dalek::SigningKey::from_bytes(&[79; 32]).verifying_key().to_bytes();
         wrong_key.ed25519_pk = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(alt_ed);
         assert!(node.import_identity(&wrong_key).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn rc15_change_password_rewraps_master_preserving_data() -> anyhow::Result<()> {
+        let node = Node::memory()?;
+        let alice = node.create_account("alice-id", "alice", "OldPass#2026")?;
+        let bob = node.create_account("bob-id", "bob", "BobPass#2026")?;
+        let id = node.create_identity_with_seed(&alice, "家庭号")?;
+        node.archive(&alice, "m1", &id.pk_fp, "INBOX", b"kept-archive")?;
+
+        // Wrong current password or weak/same new password rejected.
+        assert!(matches!(
+            node.change_password(&alice, "WrongPass#1", "NewPass#2026"),
+            Err(NodeError::Authentication)
+        ));
+        assert!(node.change_password(&alice, "OldPass#2026", "OldPass#2026").is_err());
+        assert!(node.change_password(&alice, "OldPass#2026", "12345678").is_err());
+        // Session belonging to another account cannot unwrap alice's account.
+        assert!(matches!(
+            node.change_password(&bob, "OldPass#2026", "NewPass#2026"),
+            Err(NodeError::Authentication)
+        ));
+
+        node.change_password(&alice, "OldPass#2026", "BrandNew#2026")?;
+        assert!(node.unlock("alice", "OldPass#2026").is_err());
+        let unlocked = node.unlock("alice", "BrandNew#2026")?;
+        assert_eq!(node.read_archive(&unlocked, "m1", &id.pk_fp, "INBOX")?, b"kept-archive");
+        assert!(node.identity_secret(&unlocked, &id.pk_fp).is_ok());
+        assert!(node.export_identity_mnemonic(&unlocked, &id.pk_fp)?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn rc15_same_machine_usb_delegation_on_firefly_and_core_nodes() -> anyhow::Result<()> {
+        let node = Node::memory()?;
+        let b_sess = node.create_account("b-id", "owner_b", "OwnerB#2026")?;
+        let c_sess = node.create_account("c-id", "guest_c", "GuestC#2026")?;
+        let b_id = node.create_identity_with_seed(&b_sess, "B主身份")?;
+        let c_id = node.create_identity_with_seed(&c_sess, "C委托身份")?;
+        let a_sk = ed25519_dalek::SigningKey::from_bytes(&[91; 32]);
+        let a_ed = a_sk.verifying_key().to_bytes();
+        let a_x = x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from([92; 32])).to_bytes();
+        let a_id = PublicIdentity {
+            pk_fp: protocol::fingerprint(&a_ed, &a_x),
+            ed25519_pk: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(a_ed),
+            x25519_pk: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(a_x),
+            nickname: "RemoteA".into(),
+        };
+        node.import_identity(&a_id)?;
+
+        // Works identically whether this node runs as FIREFLY_NODE or CORE_NODE.
+        for role in ["FIREFLY_NODE", "CORE_NODE"] {
+            node.set_node_role(&b_sess, role)?;
+            let usb_dir = tempfile::tempdir()?;
+            let usb_sk = ed25519_dalek::SigningKey::from_bytes(&[if role == "CORE_NODE" { 94 } else { 93 }; 32]);
+            let cfg = UsbConfig::signed(&usb_sk, "FIREFLY_NODE", 1, vec![])?;
+            media::publish(usb_dir.path(), None, Some(&serde_jcs::to_vec(&cfg)?), &Snapshot::default(), true, || true)?;
+            node.register_owned_usb(&b_sess, &cfg.usb_uuid, usb_sk.as_bytes())?;
+
+            // Without delegation, B cannot bind C's identity.
+            assert!(node
+                .set_usb_members(&b_sess, &cfg.usb_uuid, &[b_id.pk_fp.clone(), c_id.pk_fp.clone()])
+                .is_err());
+
+            // Forged signature in usb_delegations is rejected.
+            node.db.execute(
+                "INSERT INTO usb_delegations VALUES(?1,?2,?3,?4,100)",
+                params![cfg.usb_uuid, c_id.pk_fp, c_sess.account_id, vec![0u8; 64].as_slice()],
+            )?;
+            assert!(node.verified_usb_delegations(&b_sess, &cfg.usb_uuid)?.is_empty());
+            assert!(node
+                .set_usb_members(&b_sess, &cfg.usb_uuid, &[c_id.pk_fp.clone()])
+                .is_err());
+
+            // C logs in and grants genuine Ed25519 delegation -> B sees candidate and binds both!
+            node.grant_usb_delegation(&c_sess, &cfg.usb_uuid, &c_id.pk_fp, 1_760_000_000)?;
+            assert_eq!(
+                node.account_usb_delegations(&c_sess, &cfg.usb_uuid)?,
+                vec![c_id.pk_fp.clone()]
+            );
+            let candidates = node.verified_usb_delegations(&b_sess, &cfg.usb_uuid)?;
+            assert_eq!(candidates.len(), 1);
+            assert_eq!(candidates[0].0.pk_fp, c_id.pk_fp);
+            assert_eq!(candidates[0].1, "guest_c");
+
+            let mut members = vec![b_id.pk_fp.clone(), c_id.pk_fp.clone()];
+            members.sort();
+            let bound_cfg = UsbConfig::signed(&usb_sk, "FIREFLY_NODE", 2, members.clone())?;
+            let old_rec = media::recover(usb_dir.path())?;
+            media::publish(
+                usb_dir.path(),
+                Some(&old_rec),
+                Some(&serde_jcs::to_vec(&bound_cfg)?),
+                &old_rec.snapshot,
+                true,
+                || true,
+            )?;
+            node.remember_volume(&media::recover(usb_dir.path())?)?;
+            node.set_usb_members(&b_sess, &cfg.usb_uuid, &members)?;
+
+            // Remote node syncs an encrypted mail addressed to C onto B's Firefly USB.
+            let body = protocol::Body {
+                subject: format!("to-c-{role}"),
+                body_markdown: "给 C 的代收邮件".into(),
+                reply_to_id: None,
+                tags: vec![],
+                attachments: vec![],
+            };
+            let (h, p) = protocol::create_mail(
+                &a_id,
+                &a_sk,
+                std::slice::from_ref(&c_id),
+                &body,
+                1_760_000_010,
+                1_760_000_010 + 7 * 86400,
+                "NORMAL",
+            )?;
+            let remote = Node::memory()?;
+            remote.import_identity(&a_id)?;
+            remote.import_identity(&c_id)?;
+            remote.ingest(&h, Some(&p), 1_760_000_011)?;
+            remote.sync_volume_detailed(&remote.create_account("r", "remote", "RemotePass#2026")?, usb_dir.path(), 1_760_000_012)?;
+
+            // B syncs on shared home machine -> receives C's ciphertext into WAIT_UNLOCK, cannot read or sign receipt!
+            let sum_b = node.sync_volume_detailed(&b_sess, usb_dir.path(), 1_760_000_020)?;
+            assert_eq!(sum_b.received, 0);
+            assert!(node.read_archive(&b_sess, &h.mail_id, &c_id.pk_fp, "INBOX").is_err());
+
+            // C unlocks -> automatically decrypts mail and generates signed receipt!
+            let c_unlocked = node.unlock("guest_c", "GuestC#2026")?;
+            assert_eq!(node.process_unlocked(&c_unlocked, 1_760_000_030)?, 1);
+            assert!(node.read_archive(&c_unlocked, &h.mail_id, &c_id.pk_fp, "INBOX").is_ok());
+
+            // C revokes delegation -> B can no longer re-bind C.
+            node.revoke_usb_delegation(&c_sess, &cfg.usb_uuid, &c_id.pk_fp)?;
+            assert!(node
+                .set_usb_members(&b_sess, &cfg.usb_uuid, &[b_id.pk_fp.clone(), c_id.pk_fp.clone()])
+                .is_err());
+            node.set_usb_members(&b_sess, &cfg.usb_uuid, std::slice::from_ref(&b_id.pk_fp))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rc15_core_round_robin_prevents_starvation_and_recovers_lost_disk() -> anyhow::Result<()> {
+        // Check default 2 GiB core budget and backward-compatible JSON deserialization without core_usb_payload_bytes.
+        assert_eq!(AdmissionPolicy::default().core_usb_payload_bytes, 2 * 1024 * 1024 * 1024);
+        let legacy_json = serde_json::json!({
+            "direct_limit": 20,
+            "public_limit": 5,
+            "cold_limit": 5,
+            "pow_bits": 20,
+            "pool_bytes": 10 * 1024 * 1024 * 1024u64,
+            "banned": []
+        });
+        let parsed_legacy: AdmissionPolicy = serde_json::from_value(legacy_json)?;
+        assert_eq!(parsed_legacy.core_usb_payload_bytes, 2 * 1024 * 1024 * 1024);
+
+        let node_c = Node::memory()?;
+        let c_admin = node_c.create_account("admin", "admin", "StrongPass#2026")?;
+        node_c.set_node_role(&c_admin, "CORE_NODE")?;
+
+        let node_d = Node::memory()?;
+        let d_admin = node_d.create_account("admin", "admin", "StrongPass#2026")?;
+        node_d.set_node_role(&d_admin, "CORE_NODE")?;
+
+        let make_peer = |seed: u8, name: &str| -> (PublicIdentity, ed25519_dalek::SigningKey) {
+            let sk = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
+            let ed = sk.verifying_key().to_bytes();
+            let x = x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from([seed + 10; 32])).to_bytes();
+            (
+                PublicIdentity {
+                    pk_fp: protocol::fingerprint(&ed, &x),
+                    ed25519_pk: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(ed),
+                    x25519_pk: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(x),
+                    nickname: name.into(),
+                },
+                sk,
+            )
+        };
+        let (sender, sender_sk) = make_peer(41, "Sender");
+        let (recv, _) = make_peer(42, "Recv");
+        node_c.import_identity(&sender)?;
+        node_c.import_identity(&recv)?;
+        node_c.save_contact_with_audit(&c_admin, &sender, "Sender", true, Some("QR_PHOTO"), 1_760_000_000)?;
+        let mut pol = node_c.admin_policy(&c_admin)?;
+        pol.direct_limit = 50;
+        pol.core_usb_payload_bytes = 25 * 1024 * 1024;
+        pol.pool_bytes = 200 * 1024 * 1024;
+        node_c.save_policy(&c_admin, &pol)?;
+
+        // Prepare two core USB volumes (disk1 & disk2).
+        let disk1 = tempfile::tempdir()?;
+        let disk2 = tempfile::tempdir()?;
+        if media::available_space(disk1.path())? < 120 * 1024 * 1024 {
+            return Ok(());
+        }
+        let mut ids = Vec::new();
+        let raw_chunk = vec![b'R'; 3_600_000]; // ~4.8 MiB base64 payload per mail; 7 mails ~= 33.6 MiB > 25 MiB budget
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&raw_chunk);
+        let ts = 1_760_000_000u64;
+        for i in 0..7u64 {
+            let body = protocol::Body {
+                subject: format!("rr-{i}"),
+                body_markdown: "round robin payload".into(),
+                reply_to_id: None,
+                tags: vec![],
+                attachments: vec![protocol::Attachment {
+                    filename: format!("f-{i}.txt"),
+                    mime_type: "text/plain".into(),
+                    size_bytes: raw_chunk.len() as u64,
+                    data_b64: b64.clone(),
+                }],
+            };
+            let (h, p) = protocol::create_mail(&sender, &sender_sk, std::slice::from_ref(&recv), &body, ts + i, ts + 7 * 86400, "NORMAL")?;
+            ids.push(h.mail_id.clone());
+            node_c.ingest(&h, Some(&p), ts + i)?;
+        }
+
+        let k1 = ed25519_dalek::SigningKey::from_bytes(&[43; 32]);
+        let c1 = UsbConfig::signed(&k1, "CORE_NODE", 1, vec![])?;
+        media::publish(disk1.path(), None, Some(&serde_jcs::to_vec(&c1)?), &Snapshot::default(), true, || true)?;
+        node_c.authorize_core(&c_admin, &c1.usb_uuid)?;
+        node_d.authorize_core(&d_admin, &c1.usb_uuid)?;
+
+        let k2 = ed25519_dalek::SigningKey::from_bytes(&[44; 32]);
+        let c2 = UsbConfig::signed(&k2, "CORE_NODE", 1, vec![])?;
+        media::publish(disk2.path(), None, Some(&serde_jcs::to_vec(&c2)?), &Snapshot::default(), true, || true)?;
+        node_c.authorize_core(&c_admin, &c2.usb_uuid)?;
+        node_d.authorize_core(&d_admin, &c2.usb_uuid)?;
+
+        // Dispatch 1 (disk1): carries first batch (~5 mails), defers remainder -> disk1 is then LOST before reaching node_d.
+        let s1 = node_c.sync_volume_detailed(&c_admin, disk1.path(), ts + 100)?;
+        assert!(s1.deferred > 0);
+        let carried1: std::collections::BTreeSet<String> = media::recover(disk1.path())?.snapshot.payloads.keys().cloned().collect();
+        assert_eq!(carried1.len() + s1.deferred, 7);
+
+        // Dispatch 2 (disk2, zero receipts): must prioritize previously deferred mails first!
+        let s2 = node_c.sync_volume_detailed(&c_admin, disk2.path(), ts + 110)?;
+        assert!(s2.deferred > 0);
+        let carried2: std::collections::BTreeSet<String> = media::recover(disk2.path())?.snapshot.payloads.keys().cloned().collect();
+        let union_after_2: std::collections::BTreeSet<String> = carried1.union(&carried2).cloned().collect();
+        assert_eq!(union_after_2.len(), 7);
+        node_d.sync_volume_detailed(&d_admin, disk2.path(), ts + 120)?;
+
+        // Simulate disk1 was lost: a 3rd trip using disk2 (still zero receipts!) prioritizes the older push_count=1 mails (carried1)!
+        node_c.sync_volume_detailed(&c_admin, disk2.path(), ts + 130)?;
+        node_d.sync_volume_detailed(&d_admin, disk2.path(), ts + 140)?;
+
+        let relay_on_d: std::collections::BTreeSet<String> = {
+            let mut st = node_d.db.prepare("SELECT mail_id FROM relay WHERE payload IS NOT NULL")?;
+            let out = st
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<std::result::Result<std::collections::BTreeSet<_>, _>>()?;
+            out
+        };
+        assert_eq!(relay_on_d.len(), 7);
         Ok(())
     }
 }

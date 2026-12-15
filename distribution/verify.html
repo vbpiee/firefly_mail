@@ -13,14 +13,14 @@
 </style>
 <main>
 <h1>离线名片核验</h1>
-<p>当面扫描对方出示的名片，再核对短 ID 和四个词。确认码可带回电脑与同一张名片核对。</p>
+<p>当面扫描对方出示的名片，再核对短码和四个核验词。VRF 确认码可带回电脑与同一张名片核对。</p>
 <label>拍摄或选择名片二维码<input id="photo" type="file" accept="image/*" capture="environment"></label>
 <form id="form"><label for="card">或粘贴 FFCARD 名片</label>
 <textarea id="card" rows="3" maxlength="2048"></textarea><button>计算核验信息</button></form>
 <p id="error" role="alert"></p>
 <section id="result" hidden>
-  <dl><dt>昵称</dt><dd id="name"></dd><dt>短 ID</dt><dd id="short"></dd><dt>核验词（第 1 版）</dt><dd id="words"></dd>
-  <dt>确认码</dt><dd id="code"></dd><dt>完整指纹</dt><dd id="fingerprint"></dd></dl>
+  <dl><dt>昵称</dt><dd id="name"></dd><dt>短码</dt><dd id="short"></dd><dt>核验词（第 1 版）</dt><dd id="words"></dd>
+  <dt>VRF 确认码</dt><dd id="code"></dd><dt>完整指纹</dt><dd id="fingerprint"></dd></dl>
   <img id="qr" width="256" height="256" alt="供回传的完整名片二维码">
 </section>
 </main>

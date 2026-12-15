@@ -16,15 +16,43 @@ pub struct UiPreferences {
 }
 
 impl Node {
-    pub fn remember_volume(&self, media:&crate::media::Recovered)->anyhow::Result<()> {
-        use sha2::{Digest,Sha256};
-        let known:Option<(u64,String,u64,String)>=self.db.query_row("SELECT revision,digest,generation,commit_id FROM desktop_volumes WHERE uuid=?1",[&media.config.usb_uuid],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
-        if let Some((revision,digest,generation,id))=known {
-            crate::media::check_known_config(&media.config_bytes,Some((revision,digest)))?;
-            anyhow::ensure!(media.commit.generation>generation || (media.commit.generation==generation && media.commit.commit_id==id),"检测到已知提交回退或分叉，请保留两边数据");
+    pub fn remember_volume_meta(
+        &self,
+        commit: &crate::media::Commit,
+        config: &crate::media::UsbConfig,
+        config_bytes: &[u8],
+    ) -> anyhow::Result<()> {
+        use sha2::{Digest, Sha256};
+        let known: Option<(u64, String, u64, String)> = self
+            .db
+            .query_row(
+                "SELECT revision,digest,generation,commit_id FROM desktop_volumes WHERE uuid=?1",
+                [&config.usb_uuid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        if let Some((revision, digest, generation, id)) = known {
+            crate::media::check_known_config(config_bytes, Some((revision, digest)))?;
+            anyhow::ensure!(
+                commit.generation > generation
+                    || (commit.generation == generation && commit.commit_id == id),
+                "检测到已知提交回退或分叉，请保留两边数据"
+            );
         }
-        self.db.execute("INSERT OR REPLACE INTO desktop_volumes VALUES(?1,?2,?3,?4,?5)",params![media.config.usb_uuid,media.config.revision,hex::encode(Sha256::digest(&media.config_bytes)),media.commit.generation,media.commit.commit_id])?;
+        self.db.execute(
+            "INSERT OR REPLACE INTO desktop_volumes VALUES(?1,?2,?3,?4,?5)",
+            params![
+                config.usb_uuid,
+                config.revision,
+                hex::encode(Sha256::digest(config_bytes)),
+                commit.generation,
+                commit.commit_id
+            ],
+        )?;
         Ok(())
+    }
+    pub fn remember_volume(&self, media: &crate::media::Recovered) -> anyhow::Result<()> {
+        self.remember_volume_meta(&media.commit, &media.config, &media.config_bytes)
     }
     pub fn identity_settings(&self,session:&Session)->Result<Vec<(PublicIdentity,bool,bool,bool)>>{
         let mut q=self.db.prepare("SELECT i.public_json,i.active,COALESCE(b.backed_up,0),b.encrypted_seed IS NOT NULL FROM identities i LEFT JOIN identity_backups b ON b.account_id=i.account_id AND b.pk_fp=i.pk_fp WHERE i.account_id=?1 ORDER BY i.rowid")?;
@@ -252,6 +280,8 @@ impl Node {
                     "DELETE FROM identity_backups WHERE account_id=?1 AND pk_fp=?2"] {
             tx.execute(sql,params![session.account_id,fp])?;
         }
+        tx.execute("DELETE FROM usb_members WHERE pk_fp=?1", [fp])?;
+        tx.execute("DELETE FROM usb_delegations WHERE pk_fp=?1", [fp])?;
         tx.execute("DELETE FROM local_delivery WHERE receiver_fp=?1",[fp])?;
         tx.execute("DELETE FROM identities WHERE account_id=?1 AND pk_fp=?2",params![session.account_id,fp])?;
         tx.commit()?;

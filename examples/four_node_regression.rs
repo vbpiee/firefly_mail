@@ -1,9 +1,10 @@
-//! 四节点多跳离线离散事件回归测试（A/B 萤火节点 + C/D 骨干节点 + 甲/乙/丙/丁四盘）。
+//! 四节点多跳离线离散事件回归测试（A/B 萤火节点 + C/D 骨干节点 + 甲/乙/丙/丁四 U 盘）。
 //!
 //! 框架条件与验收覆盖：
-//! - 拓扑：Node-A(萤火) <--U盘甲(2h,2往返/日)--> Node-C(骨干) <--骨干盘丙/丁(12h,到端即互发)--> Node-D(骨干) <--U盘乙(2h,3往返/日)--> Node-B(萤火)
-//! - 场景一（D00..D05）：单跳/两跳/三跳/多收件人/公共广播送达签收、全员签收后双节点+U盘 payload 回收、部分签收防误删、3天 TTL + 12h 超期自动清理。
-//! - 场景二（D05..D16）：U盘甲/乙/丙途中丢失与 `COMMIT.json` 损毁只读回退，更换新盘甲2/乙2/丙2（含未授权骨干盘拦截）、单骨干降级与全周期 7 天超期归零验证。
+//! - 拓扑：Node-A(萤火) <--萤火 U 盘甲(2h,2往返/日)--> Node-C(骨干) <--骨干 U 盘丙/丁(12h,到端即互发)--> Node-D(骨干) <--萤火 U 盘乙(2h,3往返/日)--> Node-B(萤火)
+//! - 场景一（D00..D05）：单跳/两跳/三跳/多收件人/公共邮件送达签收、全员签收后双节点+U盘 payload 回收、部分签收防误删、3天 TTL + 12h 超期自动清理。
+//! - 场景二（D05..D16）：U盘甲/乙/丙途中丢失与 `COMMIT.json` 损毁只读回退，更换新盘甲2/乙2/丙2（含未授权骨干 U 盘拦截）、单骨干降级与全周期 7 天超期归零验证。
+//! - 场景三（D16+，检查点 5）：骨干 U 盘超容量防饥饿轮询装盘验证——双骨干 U 盘无回执分批汇齐 + 单骨干 U 盘丢失后连续多趟轮询补发。
 //!
 //! 离线运行命令：
 //!   CARGO_HOME="$PWD/.tools/rc-cargo" PATH="$HOME/.cargo/bin:$PATH" \
@@ -64,13 +65,13 @@ enum DriveId {
 impl DriveId {
     fn name(self) -> &'static str {
         match self {
-            DriveId::Jia => "U盘甲",
-            DriveId::Jia2 => "U盘甲2(新)",
-            DriveId::Yi => "U盘乙",
-            DriveId::Yi2 => "U盘乙2(新)",
-            DriveId::Bing => "骨干盘丙",
-            DriveId::Bing2 => "骨干盘丙2(新)",
-            DriveId::Ding => "骨干盘丁",
+            DriveId::Jia => "萤火 U 盘甲",
+            DriveId::Jia2 => "萤火 U 盘甲2(新)",
+            DriveId::Yi => "萤火 U 盘乙",
+            DriveId::Yi2 => "萤火 U 盘乙2(新)",
+            DriveId::Bing => "骨干 U 盘丙",
+            DriveId::Bing2 => "骨干 U 盘丙2(新)",
+            DriveId::Ding => "骨干 U 盘丁",
         }
     }
 }
@@ -279,12 +280,23 @@ fn fmt_t(t: u64) -> String {
     format!("D{:02} {:02}:{:02}", d, h, m)
 }
 
-fn sync_node_usb(node_ctx: &NodeCtx, drive: &DriveCtx, now: u64) -> Result<(u64, usize)> {
+fn sync_node_usb_detailed(
+    node_ctx: &NodeCtx,
+    drive: &DriveCtx,
+    now: u64,
+) -> Result<firefly_mail::node::SyncSummary> {
     let found = media::recover(&drive.usb_root)?;
     node_ctx.node.check_volume_access(&node_ctx.session, &found.config)?;
     node_ctx.node.remember_volume(&found)?;
     while !node_ctx.node.scan_next_batch(&drive.usb_root, &found.commit)? {}
-    node_ctx.node.sync_volume(&node_ctx.session, &drive.usb_root, now)
+    node_ctx
+        .node
+        .sync_volume_detailed(&node_ctx.session, &drive.usb_root, now)
+}
+
+fn sync_node_usb(node_ctx: &NodeCtx, drive: &DriveCtx, now: u64) -> Result<(u64, usize)> {
+    let summary = sync_node_usb_detailed(node_ctx, drive, now)?;
+    Ok((summary.generation, summary.received))
 }
 
 fn send_mail(
@@ -298,13 +310,44 @@ fn send_mail(
     ttl_days: u64,
     now: u64,
 ) -> Result<()> {
+    send_mail_with_payload_bytes(
+        nodes,
+        tracked,
+        label,
+        phase,
+        sender_node,
+        recipients,
+        is_public,
+        ttl_days,
+        now,
+        24 * 1024,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_mail_with_payload_bytes(
+    nodes: &BTreeMap<NodeId, NodeCtx>,
+    tracked: &mut Vec<TrackedMail>,
+    label: &str,
+    phase: &'static str,
+    sender_node: NodeId,
+    recipients: &[(Option<NodeId>, PublicIdentity)], // None node = offline ghost
+    is_public: bool,
+    ttl_days: u64,
+    now: u64,
+    target_raw_bytes: usize,
+) -> Result<()> {
     let ctx = &nodes[&sender_node];
     let mut secret = ctx.node.identity_secret(&ctx.session, &ctx.identity.pk_fp)?;
     let sk = SigningKey::from_bytes(&secret[..32].try_into().unwrap());
     secret.zeroize();
 
-    // Include a ~24 KiB attachment to measure realistic payload byte reclamation.
-    let attach_text = format!("[{label}] payload verification data sent at {now}\n").repeat(450);
+    let header_line = format!("[{label}] payload verification data sent at {now}\n");
+    let mut attach_text = String::with_capacity(target_raw_bytes + header_line.len());
+    while attach_text.len() < target_raw_bytes {
+        attach_text.push_str(&header_line);
+    }
+    attach_text.truncate(target_raw_bytes);
     let body = Body {
         subject: format!("[{label}] 跨节点测试邮件"),
         body_markdown: format!("正文验证 {label} · 发信时刻 {}", fmt_t(now)),
@@ -694,10 +737,10 @@ fn main() -> Result<()> {
                     let unauth_res = sync_node_usb(&nodes[&NodeId::D], d, now);
                     ensure!(
                         unauth_res.is_err(),
-                        "未在 D 节点授权前骨干盘丙2必须被拒收"
+                        "未在 D 节点授权前骨干 U 盘丙2必须被拒收"
                     );
                     println!(
-                        "[{}] GUARD 新骨干盘丙2未在 {} 授权前同步被正确拒绝: {}",
+                        "[{}] GUARD 新骨干 U 盘丙2未在 {} 授权前同步被正确拒绝: {}",
                         fmt_t(now),
                         at_node.name(),
                         unauth_res.unwrap_err()
@@ -706,7 +749,7 @@ fn main() -> Result<()> {
                         .node
                         .authorize_core(&nodes[&NodeId::D].session, &d.usb_uuid)?;
                     d_authorized_bing2 = true;
-                    println!("[{}] AUTH  {} 已授权新骨干盘丙2", fmt_t(now), at_node.name());
+                    println!("[{}] AUTH  {} 已授权新骨干 U 盘丙2", fmt_t(now), at_node.name());
                 }
 
                 let (gen_no, rx_cnt) = sync_node_usb(&nodes[&at_node], d, now)
@@ -967,6 +1010,173 @@ fn main() -> Result<()> {
         }
     }
 
+    // 3b. Scenario 3 / Checkpoint 5: Core USB over-budget round-robin anti-starvation & fault re-dispatch.
+    println!("\n================ 场景三（检查点 5）：骨干 U 盘超容量防饥饿轮询装盘验证 ================");
+    let mut rr_t = T0 + 16 * DAY + HOUR;
+    for nid in [NodeId::A, NodeId::B, NodeId::C, NodeId::D] {
+        let ctx = &nodes[&nid];
+        let mut pol = ctx.node.admin_policy(&ctx.session)?;
+        pol.direct_limit = 100;
+        pol.cold_limit = 100;
+        pol.pool_bytes = 500 * 1024 * 1024;
+        pol.untrusted_pool_bytes = 500 * 1024 * 1024;
+        pol.core_usb_payload_bytes = 30 * 1024 * 1024; // 30 MiB cap per backbone USB
+        ctx.node.save_policy(&ctx.session, &pol)?;
+    }
+    // 5A: 10 x ~5.0 MiB DIRECT mails (~50 MiB total > 30 MiB backbone budget), delivered across Bing2 + Ding with 0 receipts in between.
+    let rr_a_start = tracked.len();
+    for i in 1..=10usize {
+        send_mail_with_payload_bytes(
+            &nodes,
+            &mut tracked,
+            &format!("RR-5A-{i:02}"),
+            "轮询调度",
+            NodeId::A,
+            &[(Some(NodeId::B), card_b.clone())],
+            false,
+            7,
+            rr_t,
+            3_750_000,
+        )?;
+        rr_t += 1;
+    }
+    rr_t += 60;
+    sync_node_usb(&nodes[&NodeId::A], &drives[&DriveId::Jia2], rr_t)?;
+    rr_t += 2 * HOUR;
+    sync_node_usb(&nodes[&NodeId::C], &drives[&DriveId::Jia2], rr_t)?;
+
+    // First core dispatch via Bing2 (30 MiB budget -> defers part of batch).
+    rr_t += 60;
+    let sum_bing = sync_node_usb_detailed(&nodes[&NodeId::C], &drives[&DriveId::Bing2], rr_t)?;
+    ensure!(
+        sum_bing.deferred > 0 && sum_bing.sent > 0,
+        "检查点5A失败：骨干 U 盘丙2 应触发 30 MiB 容量预算并暂缓部分邮件 (sent={}, deferred={})",
+        sum_bing.sent,
+        sum_bing.deferred
+    );
+    let carried_bing: std::collections::BTreeSet<String> =
+        media::recover(&drives[&DriveId::Bing2].usb_root)?
+            .snapshot
+            .payloads
+            .into_keys()
+            .collect();
+
+    // Immediately dispatch Ding with ZERO receipts returned -> round-robin must pack all deferred items without starving!
+    rr_t += 60;
+    let sum_ding = sync_node_usb_detailed(&nodes[&NodeId::C], &drives[&DriveId::Ding], rr_t)?;
+    let carried_ding: std::collections::BTreeSet<String> =
+        media::recover(&drives[&DriveId::Ding].usb_root)?
+            .snapshot
+            .payloads
+            .into_keys()
+            .collect();
+    let rr_5a_ids: std::collections::BTreeSet<String> =
+        tracked[rr_a_start..].iter().map(|m| m.mail_id.clone()).collect();
+    let combined_5a: std::collections::BTreeSet<String> =
+        carried_bing.union(&carried_ding).cloned().collect();
+    ensure!(
+        rr_5a_ids.is_subset(&combined_5a),
+        "检查点5A失败：丙2({}) + 丁({}) 无回执分批未覆盖全部 10 封邮件 (覆盖 {}/10)",
+        carried_bing.len(),
+        carried_ding.len(),
+        rr_5a_ids.intersection(&combined_5a).count()
+    );
+    println!(
+        "  ✓ 5A 无回执分批：丙2携带 {} 封（暂缓 {} 封），丁紧接轮询携带 {} 封（暂缓 {} 封），合集覆盖 10/10 封零饥饿",
+        carried_bing.len(),
+        sum_bing.deferred,
+        carried_ding.len(),
+        sum_ding.deferred
+    );
+
+    // Deliver Bing2 & Ding to Node-D -> Node-B -> return receipts to clear 5A cleanly.
+    rr_t += 6 * HOUR;
+    sync_node_usb(&nodes[&NodeId::D], &drives[&DriveId::Bing2], rr_t)?;
+    rr_t += 60;
+    sync_node_usb(&nodes[&NodeId::D], &drives[&DriveId::Ding], rr_t)?;
+    rr_t += HOUR;
+    sync_node_usb(&nodes[&NodeId::D], &drives[&DriveId::Yi2], rr_t)?;
+    rr_t += 2 * HOUR;
+    let (_, rx_b_5a) = sync_node_usb(&nodes[&NodeId::B], &drives[&DriveId::Yi2], rr_t)?;
+    ensure!(rx_b_5a == 10, "检查点5A失败：Node-B 应一次性收到 10 封轮询邮件，实际 {rx_b_5a}");
+    update_observations(&nodes, &mut tracked, rr_t)?;
+    // Return receipts through Yi2 -> D -> Ding -> C -> Jia2 -> A -> C -> Ding -> D -> Yi2 -> B so relay pool cleans up before 5B.
+    rr_t += 2 * HOUR;
+    sync_node_usb(&nodes[&NodeId::D], &drives[&DriveId::Yi2], rr_t)?;
+    rr_t += 6 * HOUR;
+    sync_node_usb(&nodes[&NodeId::C], &drives[&DriveId::Ding], rr_t)?;
+    rr_t += 2 * HOUR;
+    sync_node_usb(&nodes[&NodeId::C], &drives[&DriveId::Jia2], rr_t)?;
+    rr_t += 2 * HOUR;
+    sync_node_usb(&nodes[&NodeId::A], &drives[&DriveId::Jia2], rr_t)?;
+    rr_t += 2 * HOUR;
+    sync_node_usb(&nodes[&NodeId::C], &drives[&DriveId::Jia2], rr_t)?;
+    rr_t += 6 * HOUR;
+    sync_node_usb(&nodes[&NodeId::D], &drives[&DriveId::Ding], rr_t)?;
+    update_observations(&nodes, &mut tracked, rr_t)?;
+
+    // 5B: 8 x ~5.0 MiB DIRECT mails (~40 MiB > 30 MiB); Bing2 carries batch 1 & is LOST, then Ding delivers ALL 8 in 2 zero-receipt trips!
+    rr_t += HOUR;
+    let rr_b_start = tracked.len();
+    for i in 1..=8usize {
+        send_mail_with_payload_bytes(
+            &nodes,
+            &mut tracked,
+            &format!("RR-5B-{i:02}"),
+            "轮询丢盘补发",
+            NodeId::A,
+            &[(Some(NodeId::B), card_b.clone())],
+            false,
+            7,
+            rr_t,
+            3_750_000,
+        )?;
+        rr_t += 1;
+    }
+    rr_t += 60;
+    sync_node_usb(&nodes[&NodeId::A], &drives[&DriveId::Jia2], rr_t)?;
+    rr_t += 2 * HOUR;
+    sync_node_usb(&nodes[&NodeId::C], &drives[&DriveId::Jia2], rr_t)?;
+
+    rr_t += 60;
+    let sum_lost = sync_node_usb_detailed(&nodes[&NodeId::C], &drives[&DriveId::Bing2], rr_t)?;
+    ensure!(sum_lost.deferred > 0, "检查点5B失败：丙2 应触发超预算截断");
+    if let Some(bing2) = drives.get_mut(&DriveId::Bing2) {
+        bing2.active = false;
+    }
+    println!(
+        "  ! 5B 模拟故障：{} 携带首批 {} 封（暂缓 {} 封）在 C->D 途中彻底丢失！",
+        DriveId::Bing2.name(),
+        sum_lost.sent,
+        sum_lost.deferred
+    );
+
+    // Ding runs Trip 1 then Trip 2 (still ZERO receipts from B!) -> older-timestamp pushed mails from lost Bing2 must rotate back out!
+    rr_t += HOUR;
+    sync_node_usb(&nodes[&NodeId::C], &drives[&DriveId::Ding], rr_t)?;
+    rr_t += 6 * HOUR;
+    sync_node_usb(&nodes[&NodeId::D], &drives[&DriveId::Ding], rr_t)?;
+    rr_t += 6 * HOUR;
+    sync_node_usb(&nodes[&NodeId::C], &drives[&DriveId::Ding], rr_t)?;
+    rr_t += 6 * HOUR;
+    sync_node_usb(&nodes[&NodeId::D], &drives[&DriveId::Ding], rr_t)?;
+
+    for tm in &tracked[rr_b_start..] {
+        let (present, _completed, has_pl) = nodes[&NodeId::D].has_relay_mail(&tm.mail_id)?;
+        ensure!(
+            present && has_pl,
+            "检查点5B失败：丢盘后 {} 未通过连续两趟轮询补齐至 Node-D",
+            tm.label
+        );
+    }
+    rr_t += HOUR;
+    sync_node_usb(&nodes[&NodeId::D], &drives[&DriveId::Yi2], rr_t)?;
+    rr_t += 2 * HOUR;
+    let (_, rx_b_5b) = sync_node_usb(&nodes[&NodeId::B], &drives[&DriveId::Yi2], rr_t)?;
+    ensure!(rx_b_5b == 8, "检查点5B失败：Node-B 应收到全部 8 封补发邮件，实际 {rx_b_5b}");
+    update_observations(&nodes, &mut tracked, rr_t)?;
+    println!("✓ [检查点 5 @ {}] 骨干 U 盘超容量双盘无回执分批与单盘丢失后连续两趟轮询补发全部 100% 送达通过！", fmt_t(rr_t));
+
     // 4. Print comprehensive per-message latency & recovery analysis table
     println!("================ 邮件投递时延与全链路追踪明细表 ================");
     println!(
@@ -1062,6 +1272,6 @@ fn main() -> Result<()> {
         a2b_post.iter().cloned().fold(f64::INFINITY, f64::min),
         a2b_post.iter().cloned().fold(0.0, f64::max)
     );
-    println!("\nALL CHECKPOINTS PASSED: 4节点多跳投递、回执签收、负载回收、超期清理、丢盘换新灾备与单骨干降级全部验收通过。");
+    println!("\nALL CHECKPOINTS PASSED: 4节点多跳投递、回执签收、负载回收、超期清理、丢盘换新灾备、单骨干降级与骨干 U 盘防饥饿轮询调度全部验收通过。");
     Ok(())
 }

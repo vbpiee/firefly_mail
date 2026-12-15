@@ -4,12 +4,20 @@ import { listen } from '@tauri-apps/api/event';
 import { Identity, shortId } from './Identity';
 import { HelpButton, HelpTopic } from './HelpModal';
 
+type DelegatedCandidate = {
+  identity: Identity;
+  account: string;
+};
+
 type Disk = {
   uuid: string;
   type: string;
   generation: number;
   owner: boolean;
+  local_owned?: boolean;
   bound: string[];
+  delegated_candidates?: DelegatedCandidate[];
+  my_delegated?: string[];
   read_only: boolean;
   free_bytes?: number | null;
 };
@@ -48,6 +56,8 @@ export default function Usb({
   const [note, setNote] = useState('');
   const [remaining, setRemaining] = useState('');
   const [progress, setProgress] = useState<SyncProgress | null>(null);
+  const [manualOpen, setManualOpen] = useState(false);
+  const [manualPath, setManualPath] = useState('');
 
   useEffect(() => {
     let active = true;
@@ -92,12 +102,14 @@ export default function Usb({
   async function inspect(location: string) {
     const found = await invoke<Disk>('usb_inspect', { path: location });
     setDisk(found);
-    setMembers(found.bound);
+    const allowed = new Set([
+      ...ids.map(id => id.pk_fp),
+      ...(found.delegated_candidates || []).map(c => c.identity.pk_fp),
+    ]);
+    setMembers(found.bound.filter(fp => allowed.has(fp)));
   }
 
-  async function choose() {
-    const folder = await invoke<string | null>('choose_folder');
-    if (!folder) return;
+  async function selectFolderPath(folder: string) {
     setDisk(null);
     setBlank(false);
     setRemaining('');
@@ -107,6 +119,20 @@ export default function Usb({
     setPath(location);
     setBlank(!exists);
     if (exists) await inspect(location);
+  }
+
+  async function choose() {
+    try {
+      const folder = await invoke<string | null>('choose_folder');
+      if (!folder) return;
+      await selectFolderPath(folder);
+    } catch (e) {
+      const msg = String(e);
+      if (msg.includes('zenity') || msg.includes('手动输入路径')) {
+        setManualOpen(true);
+      }
+      throw e;
+    }
   }
 
   async function init() {
@@ -142,6 +168,14 @@ export default function Usb({
         </div>
         <div className="page-actions">
           <HelpButton onClick={() => onOpenHelp('usb')} label="同步帮助与流程" />
+          <button
+            type="button"
+            className="secondary"
+            disabled={busy}
+            onClick={() => setManualOpen(v => !v)}
+          >
+            手动输入路径…
+          </button>
           <button type="button" className="primary" disabled={busy} onClick={() => run(choose)}>
             选择 U 盘…
           </button>
@@ -149,6 +183,33 @@ export default function Usb({
       </div>
 
       <fieldset disabled={busy} style={{ border: 0, padding: 0, margin: 0 }}>
+        {manualOpen && (
+          <form
+            className="card-box"
+            style={{ marginBottom: 14, display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}
+            onSubmit={e => {
+              e.preventDefault();
+              const target = manualPath.trim();
+              if (!target) return;
+              run(async () => {
+                await selectFolderPath(target);
+                setManualOpen(false);
+              });
+            }}
+          >
+            <input
+              className="field-input"
+              style={{ flex: 1, minWidth: 240 }}
+              aria-label="手动输入 U 盘挂载路径"
+              placeholder="例如 /media/user/USB_DRIVE 或 U 盘根目录完整路径"
+              value={manualPath}
+              onChange={e => setManualPath(e.target.value)}
+            />
+            <button type="submit" className="primary">
+              打开目录
+            </button>
+          </form>
+        )}
         {!path && (
           <div className="card-box tinted">
             <p className="muted" style={{ margin: 0 }}>
@@ -170,11 +231,14 @@ export default function Usb({
             <p className="muted" style={{ fontSize: 13 }}>
               将在所选位置新建 Firefly_USB_Root 目录，保留盘上原有其他文件。初始化默认不绑定任何身份。
             </p>
+            <p className="muted" style={{ fontSize: 12.5, marginTop: 4 }}>
+              文件系统建议：跨 Windows / macOS / Linux 交换请首选 <strong>exFAT</strong>（小容量萤火 U 盘亦可用 FAT32）；<strong>骨干 U 盘禁止使用 NTFS</strong>，创建时将自动校验拦截并提示格式化为 exFAT。
+            </p>
             <div className="page-actions">
               {admin && (
                 <select className="field-select" style={{ width: 'auto' }} value={kind} onChange={e => setKind(e.target.value)}>
-                  <option value="FIREFLY_NODE">普通萤火盘</option>
-                  <option value="CORE_NODE">骨干盘</option>
+                  <option value="FIREFLY_NODE">萤火 U 盘</option>
+                  <option value="CORE_NODE">骨干 U 盘</option>
                 </select>
               )}
               <button type="button" className="primary" onClick={() => run(init)}>
@@ -195,7 +259,7 @@ export default function Usb({
                     </span>
                   </h3>
                   <p style={{ margin: 0, fontSize: '0.92rem' }}>
-                    第 {disk.generation} 代 · {disk.type === 'CORE_NODE' ? '骨干盘' : '普通萤火盘'}
+                    第 {disk.generation} 代 · {disk.type === 'CORE_NODE' ? '骨干 U 盘' : '萤火 U 盘'}
                     {disk.read_only ? ' · 只读恢复' : ''}
                     {disk.free_bytes != null ? ` · 剩余空间 ${formatSpace(disk.free_bytes)}` : ''}
                   </p>
@@ -232,71 +296,166 @@ export default function Usb({
                       className="soft-btn"
                       onClick={() => run(async () => setNote(await invoke('authorize_core', { path })))}
                     >
-                      授权骨干盘
+                      授权骨干 U 盘
                     </button>
                   )}
                 </div>
               </div>
             </div>
 
-            {disk.type === 'FIREFLY_NODE' && (
-              <div className="card-box">
-                <h3 style={{ marginTop: 0, fontSize: 15 }}>通过此盘同步的身份名单</h3>
-                {disk.owner ? (
-                  <>
-                    <div className="two-col-cards" style={{ marginBottom: 10 }}>
-                      {ids.map(id => (
-                        <label
-                          key={id.pk_fp}
-                          className={`identity-row ${members.includes(id.pk_fp) ? 'active' : ''}`}
-                          style={{ margin: 0, justifyContent: 'flex-start' }}
-                        >
-                          <input
-                            type="checkbox"
-                            disabled={disk.read_only}
-                            checked={members.includes(id.pk_fp)}
-                            onChange={e =>
-                              setMembers(
-                                e.target.checked
-                                  ? [...members, id.pk_fp]
-                                  : members.filter(fp => fp !== id.pk_fp),
-                              )
-                            }
-                          />
-                          <span>
-                            <strong>{id.nickname}</strong> · <span className="mono">{shortId(id.pk_fp)}</span>
-                          </span>
-                        </label>
-                      ))}
-                    </div>
-                    {members.length > 1 && (
-                      <p className="muted" style={{ fontSize: 12.5, margin: '6px 0' }}>
-                        盘上的多个身份可被同时观察到。
+            {disk.type === 'FIREFLY_NODE' && (() => {
+              const delegatedList = disk.delegated_candidates || [];
+              const permittedSet = new Set([
+                ...ids.map(id => id.pk_fp),
+                ...delegatedList.map(c => c.identity.pk_fp),
+              ]);
+              const staleBound = disk.bound.filter(fp => !permittedSet.has(fp));
+              const myDelegatedSet = new Set(disk.my_delegated || []);
+              return (
+                <div className="card-box">
+                  <h3 style={{ marginTop: 0, fontSize: 15 }}>通过此盘同步的身份名单</h3>
+                  {disk.owner ? (
+                    <>
+                      <div className="two-col-cards" style={{ marginBottom: 10 }}>
+                        {ids.map(id => (
+                          <label
+                            key={id.pk_fp}
+                            className={`identity-row ${members.includes(id.pk_fp) ? 'active' : ''}`}
+                            style={{ margin: 0, justifyContent: 'flex-start' }}
+                          >
+                            <input
+                              type="checkbox"
+                              disabled={disk.read_only}
+                              checked={members.includes(id.pk_fp)}
+                              onChange={e =>
+                                setMembers(
+                                  e.target.checked
+                                    ? [...members, id.pk_fp]
+                                    : members.filter(fp => fp !== id.pk_fp),
+                                )
+                              }
+                            />
+                            <span>
+                              <strong>{id.nickname}</strong> · <span className="mono">{shortId(id.pk_fp)}</span>
+                            </span>
+                          </label>
+                        ))}
+                      </div>
+                      {delegatedList.length > 0 && (
+                        <div style={{ marginTop: 10 }}>
+                          <div className="muted" style={{ fontSize: 12.5, marginBottom: 6 }}>
+                            同机其他账号已授权代收发的身份（由对方登录并签名委托）：
+                          </div>
+                          <div className="two-col-cards" style={{ marginBottom: 10 }}>
+                            {delegatedList.map(({ identity: cid, account: ownerAcct }) => (
+                              <label
+                                key={cid.pk_fp}
+                                className={`identity-row ${members.includes(cid.pk_fp) ? 'active' : ''}`}
+                                style={{ margin: 0, justifyContent: 'flex-start' }}
+                              >
+                                <input
+                                  type="checkbox"
+                                  disabled={disk.read_only}
+                                  checked={members.includes(cid.pk_fp)}
+                                  onChange={e =>
+                                    setMembers(
+                                      e.target.checked
+                                        ? [...members, cid.pk_fp]
+                                        : members.filter(fp => fp !== cid.pk_fp),
+                                    )
+                                  }
+                                />
+                                <span>
+                                  <strong>{cid.nickname}</strong> · <span className="mono">{shortId(cid.pk_fp)}</span>{' '}
+                                  <span className="badge badge-verified">账号 {ownerAcct} 已授权</span>
+                                </span>
+                              </label>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                      {staleBound.length > 0 && (
+                        <p className="muted" style={{ fontSize: 12.5, margin: '6px 0' }}>
+                          提示：盘上原有指纹 {staleBound.map(shortId).join('、')} 已撤销授权或停用，请点击「保存绑定」将其移出名单。
+                        </p>
+                      )}
+                      {members.length > 1 && (
+                        <p className="muted" style={{ fontSize: 12.5, margin: '6px 0' }}>
+                          盘上的多个身份可被同时观察到。
+                        </p>
+                      )}
+                      <button
+                        type="button"
+                        className="soft-btn"
+                        disabled={disk.read_only}
+                        onClick={() =>
+                          run(async () => {
+                            setProgress(null);
+                            await invoke('usb_bind', { path, uuid: disk.uuid, members });
+                            await inspect(path);
+                            setNote('绑定名单已保存');
+                          })
+                        }
+                      >
+                        保存绑定
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <p className="muted" style={{ margin: 0, fontSize: 13 }}>
+                        绑定身份：{disk.bound.map(shortId).join('、') || '无'}
                       </p>
-                    )}
-                    <button
-                      type="button"
-                      className="soft-btn"
-                      disabled={disk.read_only}
-                      onClick={() =>
-                        run(async () => {
-                          setProgress(null);
-                          await invoke('usb_bind', { path, uuid: disk.uuid, members });
-                          await inspect(path);
-                          setNote('绑定名单已保存');
-                        })
-                      }
-                    >
-                      保存绑定
-                    </button>
-                  </>
-                ) : (
-                  <p className="muted" style={{ margin: 0, fontSize: 13 }}>
-                    绑定身份：{disk.bound.map(shortId).join('、') || '无'}
-                  </p>
-                )}
-              </div>
-            )}
+                      {disk.local_owned && ids.length > 0 && (
+                        <div style={{ marginTop: 12, paddingTop: 12, borderTop: '1px solid var(--ff-border)' }}>
+                          <strong style={{ fontSize: 13.5 }}>委托此同机萤火 U 盘代收发我的身份</strong>
+                          <p className="muted" style={{ fontSize: 12.5, margin: '4px 0 8px' }}>
+                            该萤火 U 盘归属于本机其他账号。点击授权后，需由归属账号登录并勾选「保存绑定」写入 U 盘；盘主可代收您的加密密文但永远无法解密阅读，需等您本机登录后自动解锁并生成回执。
+                          </p>
+                          <div className="list-stack" style={{ gap: 8 }}>
+                            {ids.map(id => {
+                              const granted = myDelegatedSet.has(id.pk_fp);
+                              return (
+                                <div key={id.pk_fp} className={`identity-row ${granted ? 'active' : ''}`}>
+                                  <span>
+                                    <strong>{id.nickname}</strong> · <span className="mono">{shortId(id.pk_fp)}</span>{' '}
+                                    <span className={`badge ${granted ? 'badge-verified' : 'badge-unverified'}`}>
+                                      {granted ? '已授权此盘代收发' : '未授权'}
+                                    </span>
+                                  </span>
+                                  <button
+                                    type="button"
+                                    className={granted ? 'danger-link' : 'soft-btn'}
+                                    disabled={disk.read_only}
+                                    onClick={() =>
+                                      run(async () => {
+                                        await invoke('usb_delegate', {
+                                          path,
+                                          uuid: disk.uuid,
+                                          fp: id.pk_fp,
+                                          grant: !granted,
+                                        });
+                                        await inspect(path);
+                                        setNote(
+                                          !granted
+                                            ? `已授权此盘为「${id.nickname}」代收发，请切换归属账号保存绑定`
+                                            : `已撤销对「${id.nickname}」的代收发授权，建议归属账号重新保存绑定`,
+                                        );
+                                      })
+                                    }
+                                  >
+                                    {granted ? '撤销授权' : '授权代收发'}
+                                  </button>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+              );
+            })()}
 
             <div className="card-box" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12 }}>
               <div>

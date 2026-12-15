@@ -85,26 +85,32 @@ async function runAcceptance(fixture) {
     throw Error(cmd+' 意外成功');
   }
   try {
-    step='登录页项目简介与注册密码确认'; trace(step);
+    step='登录页项目简介、使用协议勾选与注册密码确认'; trace(step);
     await click('项目简介');
-    await until(()=>q('[role=dialog]')?.textContent.includes('rc1.4') && q('[role=dialog]')?.textContent.includes('愿「萤火之光」伴你身边，希望永在！'),'登录页项目简介弹窗');
+    await until(()=>q('[role=dialog]')?.textContent.includes('rc1.5') && q('[role=dialog]')?.textContent.includes('PolyForm Noncommercial 1.0.0') && q('[role=dialog]')?.textContent.includes('愿「萤火之光」伴你身边，希望永在！'),'登录页项目简介弹窗');
     await click('关闭');
     await click('创建账号');
+    if(!button('确认创建')?.disabled) throw Error('未勾选使用协议时不应允许创建账号');
+    await click('《使用协议与免责声明》');
+    await until(()=>q('[role=dialog]')?.textContent.includes('PolyForm Noncommercial 1.0.0') && q('[role=dialog]')?.textContent.includes('开发者不承担任何责任'),'使用协议与免责声明弹窗');
+    await click('关闭');
+    q('#agree-terms-checkbox').click();
+    await until(()=>!button('确认创建')?.disabled,'勾选使用协议后启用确认创建');
     await fill('.login input[list]','验收账号');
     await fill('input[type=password]','12345');
-    await fill('label:last-of-type input','12345');
+    await fill('.login-card > label:last-of-type input','12345');
     await click('确认创建');
     await until(()=>q('.error')?.textContent.includes('8 个字符'),'拒绝短密码');
     await fill('input[type=password]','12345678');
-    await fill('label:last-of-type input','12345678');
+    await fill('.login-card > label:last-of-type input','12345678');
     await click('确认创建');
     await until(()=>q('.error')?.textContent.includes('弱口令'),'拒绝常见弱口令');
     await fill('input[type=password]','fixture-only');
-    await fill('label:last-of-type input','wrong-password');
+    await fill('.login-card > label:last-of-type input','wrong-password');
     await click('确认创建');
     await until(()=>q('.error')?.textContent.includes('不一致'),'密码不一致');
     if((await invoke('accounts')).includes('验收账号'))throw Error('错误密码创建了账号');
-    await fill('label:last-of-type input','fixture-only');
+    await fill('.login-card > label:last-of-type input','fixture-only');
     await click('确认创建');
     await click('新建身份');
     await fill('[role=dialog] input','家庭私密号');
@@ -129,35 +135,48 @@ async function runAcceptance(fixture) {
     observed.push('注册密码校验、身份名片与二维码、初始化空名单、保存绑定、跨账号访客隔离通过');
     step='管理员设置'; trace(step);
     await click('节点管理');
-    const defaults = {direct_limit:20,public_limit:5,cold_limit:5,pow_bits:20};
+    const defaults = {
+      direct_limit: 20,
+      public_limit: 5,
+      cold_limit: 5,
+      pow_bits: 20,
+      usb_payload_bytes: 268435456,
+      core_usb_payload_bytes: 2147483648,
+    };
     for(const [key,v] of Object.entries(defaults)) {
       await until(() => q('[name='+key+']')?.value === String(v),key);
     }
-    observed.push('默认值 · DIRECT 20 / PUBLIC 5 / 冷启动 5 / PoW 20');
+    observed.push('默认值 · DIRECT 20 / PUBLIC 5 / 冷启动 5 / PoW 20 / 萤火 U 盘 256 MiB / 骨干 U 盘 2 GiB');
     step='节点角色';
     await fill('article select','CORE_NODE');
-    await until(asyncRole,'核心节点');
+    await until(()=>q('[role=alertdialog]')?.textContent.includes('至少 8 GB 物理内存') && q('[role=alertdialog]')?.textContent.includes('2 GiB'),'切换骨干节点内存与磁盘要求确认弹窗');
+    await click('取消');
+    if(await invoke('get_role')!=='FIREFLY_NODE') throw Error('取消确认后角色不应变更');
+    await fill('article select','CORE_NODE');
+    await until(()=>q('[role=alertdialog]'),'再次弹出骨干节点确认框');
+    await click('了解要求，确认切换为骨干节点');
+    await until(asyncRole,'骨干节点');
     function asyncRole(){ return q('article select').value === 'CORE_NODE'; }
     if(await invoke('get_role')!=='CORE_NODE') throw Error('角色保存失败');
     await fill('article select','FIREFLY_NODE');
     if(await invoke('get_role')!=='FIREFLY_NODE') throw Error('角色恢复失败');
-    observed.push('节点角色 · 核心节点与萤火节点双向切换成功');
-    step='骨干盘登记';
+    observed.push('节点角色 · 骨干节点 8 GB 内存提示弹窗（取消保护与确认切换）及萤火节点双向切换成功');
+    step='骨干 U 盘登记';
     await click('U盘管理与同步');
     await pick('backbone');
     await click('接收邮件');
-    await until(()=>q('article .error')?.textContent.includes('尚未授权'),'未授权骨干盘');
-    await click('授权骨干盘');
-    await until(()=>q('article pre')?.textContent.includes('已授权骨干盘'),'骨干盘登记');
+    await until(()=>q('article .error')?.textContent.includes('尚未授权'),'未授权骨干 U 盘');
+    await click('授权骨干 U 盘');
+    await until(()=>q('article pre')?.textContent.includes('已授权骨干 U 盘'),'骨干 U 盘登记');
     await click('双向同步');
-    await until(()=>q('article pre')?.textContent.includes('第 2 代') && q('article pre')?.textContent.includes('发送 ') && q('article pre')?.textContent.includes('接收 '),'已授权骨干盘写回');
-    observed.push('骨干盘 · 登记前接收被拒；登记后双向同步发布第 2 代并显示发送/接收计数');
+    await until(()=>q('article pre')?.textContent.includes('第 2 代') && q('article pre')?.textContent.includes('发送 ') && q('article pre')?.textContent.includes('接收 '),'已授权骨干 U 盘写回');
+    observed.push('骨干 U 盘 · 登记前接收被拒；登记后双向同步发布第 2 代并显示发送/接收计数');
     step='非法黑名单指纹';
     await policy({banned:'1234'},'核对');
     observed.push('短指纹保存被拒绝');
     await policy({direct_limit:1,public_limit:1,banned:fixture.banned});
     step='混合定向批次';
-    await receive('mixed',['新入池 2，已在池 0，拒收 2','定向配额 1','黑名单 1','本账号新收 2']);
+    await receive('mixed',['新入池 2，已在池 0，拒收 2','加密私信配额 1','黑名单 1','本账号新收 2']);
     const last = await until(() => [...document.querySelectorAll('.list button')].find(b=>b.textContent.includes(fixture.last)),fixture.last);
     if(document.querySelectorAll('.list button').length!==2) throw Error('收件箱数量错误');
     await click('收件箱'); last.click();
@@ -185,7 +204,7 @@ async function runAcceptance(fixture) {
     await receive('public',['新入池 0，已在池 2，拒收 1','冷启动限流 1']);
     step='公共配额';
     await policy({public_limit:1,cold_limit:5});
-    await receive('public',['新入池 0，已在池 2，拒收 1','公共配额 1']);
+    await receive('public',['新入池 0，已在池 2，拒收 1','公共邮件配额 1']);
     step='放宽公共配额';
     await policy({public_limit:2});
     await receive('public',['新入池 1，已在池 2，拒收 0']);
@@ -203,12 +222,12 @@ async function runAcceptance(fixture) {
     await denied('get_policy',{},'管理员');
     await denied('set_role',{role:'CORE_NODE'},'authentication');
     await click('U盘管理与同步');
-    if(button('授权骨干盘')) throw Error('普通账号可见管理入口');
+    if(button('授权骨干 U 盘')) throw Error('普通账号可见管理入口');
     await denied('authorize_core',{path:fixture.media+'/backbone'},'authentication');
     await denied('usb_receive',{path:fixture.media+'/backbone'},'管理员');
     await click('传递报告');
     await until(()=>q('article').innerText.includes('暂无记录'),'普通账号报告');
-    observed.push('普通账号 · 无节点管理及骨干盘授权按钮；后端拒绝读取/更改准入设置及更改角色；本人报告为空');
+    observed.push('普通账号 · 无节点管理及骨干 U 盘授权按钮；后端拒绝读取/更改准入设置及更改角色；本人报告为空');
     await click('锁定账号');
     await login('admin');
     await click('节点管理');
@@ -223,12 +242,12 @@ async function runAcceptance(fixture) {
     if(!q('.capacity-bar-wrap')?.textContent.includes('MiB') || !button('录制视频')) throw Error('写信页缺少剩余 MiB 空间或录制视频按钮');
     if(!q('.ttl-select-wrap select')) throw Error('写信页缺少投递有效期选择');
     const [myId]=await invoke('identities');
-    await denied('send_message',{sender:myId.pk_fp,recipient:'',subject:'',text:'test',kind:'DIRECT'},'私信须选择收件人');
+    await denied('send_message',{sender:myId.pk_fp,recipient:'',subject:'',text:'test',kind:'DIRECT'},'加密私信须选择收件人');
     await click('新建公共邮件');
     if(!q('.public-address')?.textContent.includes('Public')||q('#address-search'))throw Error('公共收件人未固定');
     if(q('.public-address').textContent.includes('防留空误发'))throw Error('Public 旁仍存在多余括号提示');
     if(button('录制视频')) throw Error('公共邮件不应显示录制视频按钮');
-    await click('Public 广场');
+    await click('公共广场');
     const publicRow=await until(()=>q('.list button'),'公共邮件');
     publicRow.click();
     await until(()=>q('.mail-meta')?.textContent.includes('Public'),'公共邮件详情');
@@ -386,16 +405,32 @@ async function runAcceptance(fixture) {
 
     await click('联系人与核验');
     const idCardEl = await until(()=>q('.identity'),'联系人离线名片码区');
+    const idPanelEl = q('.identity-card-panel');
+    const idFooterEl = q('.identity-card-footer');
+    if(!idPanelEl || !idFooterEl || !(idPanelEl.compareDocumentPosition(idFooterEl) & Node.DOCUMENT_POSITION_FOLLOWING) || !q('.identity-card-footer textarea')) {
+      throw Error('名片布局不正确：离线核验名片与按钮应位于底部左对齐 footer');
+    }
     const remarksEl = await until(()=>q('[data-section="contact-remarks"]'),'联系人个人备注区');
     const verifyEl = await until(()=>q('[data-section="contact-verify"]'),'联系人线下核验区');
     if(!(idCardEl.compareDocumentPosition(remarksEl) & Node.DOCUMENT_POSITION_FOLLOWING) || !(remarksEl.compareDocumentPosition(verifyEl) & Node.DOCUMENT_POSITION_FOLLOWING)) {
       throw Error('联系人右栏布局顺序不正确：应为 离线名片码 -> 个人备注 -> 线下核验');
     }
-    if(!button('确认已当面核验')?.disabled || !button('确认码核验')?.disabled || !button('确认二维码核验')?.disabled) {
+    if(!button('确认已当面核验')?.disabled || !button('VRF 确认码核验')?.disabled || !button('确认二维码核验')?.disabled) {
       throw Error('核验确认按钮初始未处于禁用防误点状态');
+    }
+    const way3Title = q('[data-verify-method="in-person"] strong')?.textContent || '';
+    if(!way3Title.includes('方式三 · 当面核对短码与四个核验词') || way3Title.includes('防误点校验')) {
+      throw Error('方式三标题不符合 rc1.5 规范：' + way3Title);
+    }
+    const verifyRows = [...document.querySelectorAll('[data-verify-method="in-person"] .verify-row')];
+    if(verifyRows.length !== 2 || verifyRows[0].querySelector('.verify-row-label')?.textContent?.trim() !== '短码' || verifyRows[1].querySelector('.verify-row-label')?.textContent?.trim() !== '核验词') {
+      throw Error('方式三双行布局不正确：应分为「短码」与「核验词」两行');
     }
     const pills = [...document.querySelectorAll('[data-verify-method="in-person"] .verify-pill')];
     if(pills.length !== 5) throw Error('当面核验防误点解锁项数量应为 5（短码 + 4 词），实际：' + pills.length);
+    if(pills.some(p => p.textContent.includes('短码 ·') || p.textContent.includes('词1 ·'))) {
+      throw Error('方式三锁标项内不应保留「短码 ·」或「词1 ·」冗余前缀');
+    }
     for(let idx = 0; idx < 4; idx++) pills[idx].click();
     await sleep(50);
     if(!button('确认已当面核验')?.disabled) throw Error('仅解锁 4/5 项时不应允许提交当面核验');
@@ -404,21 +439,21 @@ async function runAcceptance(fixture) {
     await click('确认已当面核验');
     await until(()=>q('[data-section="contact-verify"]')?.innerText.includes('已当面核验 · 核验历史') && !q('[data-verify-method="in-person"]'),'已核验隐藏输入框并展示核验历史');
 
-    // Unverify then verify Way 2 (20-char 100-bit code with dedicated confirm button; reject legacy 12-char)
+    // Unverify then verify Way 2 (20-char 100-bit VRF code with dedicated confirm button; reject legacy 12-char)
     await click('取消核验');
     await click('确认取消核验');
     await until(()=>q('[data-verify-method="code"]'),'取消核验后恢复独立核验区');
-    await fill('[aria-label="手机核验确认码"]', 'VRF-0000-0000-0000');
-    await click('确认码核验');
-    await until(()=>q('.error')?.textContent.includes('核验确认码不匹配'),'错误或旧版 12 位确认码被拒');
+    await fill('[aria-label="VRF 确认码"]', 'VRF-0000-0000-0000');
+    await click('VRF 确认码核验');
+    await until(()=>q('.error')?.textContent.includes('VRF 确认码不匹配'),'错误或旧版 12 位确认码被拒');
     const [activeContact] = await invoke('contact_list');
     const vBytes = new Uint8Array([...new TextEncoder().encode('FF_VERIFY31\0'), ...activeContact[0].pk_fp.match(/../g).map(h=>parseInt(h,16))]);
     const vDigest = new Uint8Array(await crypto.subtle.digest('SHA-256', vBytes));
     const vBits = Array.from(vDigest, b => b.toString(2).padStart(8, '0')).join('').slice(0, 100);
     const vCode = 'VRF-' + vBits.match(/.{5}/g).map(b => '0123456789ABCDEFGHJKMNPQRSTVWXYZ'[parseInt(b, 2)]).join('').match(/.{4}/g).join('-');
-    await fill('[aria-label="手机核验确认码"]', vCode);
-    await click('确认码核验');
-    await until(()=>q('[data-section="contact-verify"]')?.innerText.includes('已当面核验 · 核验历史'),'20 位确认码独立确认升级核验');
+    await fill('[aria-label="VRF 确认码"]', vCode);
+    await click('VRF 确认码核验');
+    await until(()=>q('[data-section="contact-verify"]')?.innerText.includes('已当面核验 · 核验历史'),'VRF 确认码独立确认升级核验');
 
     // Unverify then verify Way 1 (QR photo staged check + dedicated confirm button)
     await click('取消核验');
@@ -452,10 +487,17 @@ async function runAcceptance(fixture) {
     await click('中（默认）');
     await fill('article select','15');
 
-    // Verify sidebar version modal and same-account dual-identity reply + header identity filter
-    if(!q('.version-btn')?.textContent.includes('rc1.4')) throw Error('左下角版本号未显示 rc1.4');
+    // Verify sidebar footer buttons (version/about + terms modal, static lines removed)
+    if(!q('.version-btn')?.textContent.includes('rc1.5')) throw Error('左下角版本号未显示 rc1.5');
+    const sidebarFootText = q('.sidebar-foot')?.textContent || '';
+    if(sidebarFootText.includes('全离线本地加密存储') || sidebarFootText.includes('协议 ffusb/3.1')) {
+      throw Error('左下角不应再展示静态协议/存储说明文字');
+    }
     await click('项目简介');
-    await until(()=>q('[role=dialog]')?.textContent.includes('ffusb/3.1') && q('[role=dialog]')?.textContent.includes('愿「萤火之光」伴你身边，希望永在！'),'左下角版本号弹窗展示项目简介');
+    await until(()=>q('[role=dialog]')?.textContent.includes('PolyForm Noncommercial 1.0.0') && q('[role=dialog]')?.textContent.includes('愿「萤火之光」伴你身边，希望永在！'),'左下角版本号弹窗展示项目简介');
+    await click('关闭');
+    await click('使用协议与免责声明');
+    await until(()=>q('[role=dialog]')?.textContent.includes('PolyForm Noncommercial 1.0.0') && q('[role=dialog]')?.textContent.includes('开发者不承担任何责任'),'左下角打开使用协议与免责声明弹窗');
     await click('关闭');
     await click('新建身份');
     await fill('[role=dialog] input','同账号分身二');
@@ -542,6 +584,54 @@ async function runAcceptance(fixture) {
     await until(()=>![...document.querySelectorAll('.list button')].some(b=>b.textContent.includes('个人盘待发测试')),'个人盘同步后移出待发队列');
     observed.push('个人盘同步发信后正确清出待发队列');
 
+    // Same-machine Firefly USB delegation (方案 A): admin grants delegation on 验收账号's blank USB, owner saves binding.
+    step='同机萤火 U 盘委托绑定'; trace(step);
+    await click('锁定账号');
+    await login('admin');
+    await click('U盘管理与同步');
+    await pick('blank');
+    await until(()=>q('article')?.innerText.includes('委托此同机萤火 U 盘代收发我的身份'),'同机访客识别归属盘委托入口');
+    await click('授权代收发');
+    await until(()=>button('撤销授权') && q('article')?.innerText.includes('已授权此盘代收发'),'admin 授权委托代收发');
+    await click('锁定账号');
+    await login('验收账号');
+    await click('U盘管理与同步');
+    await pick('blank');
+    await until(()=>q('article')?.innerText.includes('同机其他账号已授权代收发的身份') && q('article')?.innerText.includes('账号 admin 已授权'),'归属账号识别已签名的委托身份');
+    const delegateCheck = [...document.querySelectorAll('article input[type=checkbox]')].find(c => !c.checked);
+    if(!delegateCheck) throw Error('未找到同机委托身份复选框');
+    delegateCheck.click();
+    await click('保存绑定');
+    await until(()=>q('article pre')?.innerText.includes('已保存'),'保存委托身份绑定');
+    if(document.querySelectorAll('article input[type=checkbox]:checked').length !== 2) {
+      throw Error('萤火 U 盘应同时绑定本账号与委托身份');
+    }
+    observed.push('同机萤火 U 盘双向签名授权与代收发绑定保存通过');
+
+    // Account login password change test on 验收账号.
+    step='修改登录密码'; trace(step);
+    await click('显示与安全设置');
+    await fill('form.policy label:nth-of-type(1) input', 'wrong-current');
+    await fill('form.policy label:nth-of-type(2) input', 'Rc15Pass#2026');
+    await fill('form.policy label:nth-of-type(3) input', 'Rc15Pass#2026');
+    await click('更新登录密码');
+    await until(()=>q('.error')?.textContent.includes('当前密码不正确'),'错误当前密码被拒绝');
+    await fill('form.policy label:nth-of-type(1) input', 'fixture-only');
+    await fill('form.policy label:nth-of-type(2) input', 'Rc15Pass#2026');
+    await fill('form.policy label:nth-of-type(3) input', 'Rc15Pass#2026');
+    await click('更新登录密码');
+    await until(()=>q('output[role=status]')?.textContent.includes('登录密码已更新'),'成功更新登录密码');
+    await click('锁定账号');
+    await fill('.login input[list]', '验收账号');
+    await fill('input[type=password]', 'fixture-only');
+    await click('登录');
+    await until(()=>q('.error')?.textContent.includes('账号或密码错误'),'修改密码后旧密码失效');
+    await fill('.login input[list]', '验收账号');
+    await fill('input[type=password]', 'Rc15Pass#2026');
+    await click('登录');
+    await until(()=>button('锁定账号'),'使用新密码登录成功');
+    observed.push('修改登录密码（错误当前口令拒绝、旧口令失效、新口令解锁主密钥）通过');
+
     // Brute-force login cooldown test on 验收账号 (isolated from admin).
     await click('锁定账号');
     for (let i = 1; i <= 3; i++) {
@@ -561,7 +651,7 @@ async function runAcceptance(fixture) {
     await sleep(300);
     await until(()=>!q('.login-cooldown') && !button('登录')?.disabled,'等待 5 秒冷却结束');
     await fill('.login input[list]', '验收账号');
-    await fill('input[type=password]', 'fixture-only');
+    await fill('input[type=password]', 'Rc15Pass#2026');
     await click('登录');
     await until(()=>button('锁定账号'),'冷却后重新登录');
     await until(()=>q('.toast')?.textContent.includes('4 次失败'),'登录后弹出异常尝试提醒');

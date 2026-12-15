@@ -11,11 +11,12 @@ type Policy = {
   untrusted_total_limit: number;
   untrusted_pool_bytes: number;
   usb_payload_bytes: number;
+  core_usb_payload_bytes: number;
   banned: string[];
 };
 
 const fields = [
-  ['direct_limit', '每位发件人的定向邮件上限', 0, 4294967295],
+  ['direct_limit', '每位发件人的加密私信上限', 0, 4294967295],
   ['public_limit', '每位发件人的公共邮件上限', 0, 4294967295],
   ['cold_limit', '未核验发件人每批新信上限', 0, 4294967295],
   ['batch_global_limit', '单批陌生人全局新信上限', 0, 4294967295],
@@ -23,7 +24,8 @@ const fields = [
   ['pow_bits', 'PoW 难度（位）', 20, 32],
   ['pool_bytes', '中转池空间上限（字节）', 0, 2 ** 50],
   ['untrusted_pool_bytes', '陌生人总空间配额上限（字节）', 0, 2 ** 50],
-  ['usb_payload_bytes', '单次 U 盘快照负载预算（字节，20 MiB–512 MiB）', 20 * 1024 * 1024, 512 * 1024 * 1024],
+  ['usb_payload_bytes', '萤火 U 盘单次快照负载预算（字节，20 MiB–512 MiB）', 20 * 1024 * 1024, 512 * 1024 * 1024],
+  ['core_usb_payload_bytes', '骨干 U 盘单次快照负载预算（字节，20 MiB–2 GiB）', 20 * 1024 * 1024, 2 * 1024 * 1024 * 1024],
 ] as const;
 
 function formatBytes(bytes: number): string {
@@ -68,7 +70,10 @@ export default function AdminPolicy() {
         <div className="policy">
           {fields.map(([key, label, min, max]) => {
             const isByteField =
-              key === 'pool_bytes' || key === 'untrusted_pool_bytes' || key === 'usb_payload_bytes';
+              key === 'pool_bytes' ||
+              key === 'untrusted_pool_bytes' ||
+              key === 'usb_payload_bytes' ||
+              key === 'core_usb_payload_bytes';
             return (
               <label key={key} className={isByteField ? 'full-span' : undefined}>
                 <span>

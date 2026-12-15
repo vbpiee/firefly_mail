@@ -5,9 +5,10 @@ import './style.css';
 import appIconUrl from './assets/app-icon.png';
 import AdminPolicy from './AdminPolicy';
 import AdminAccounts from './AdminAccounts';
-import AboutModal, { APP_VERSION, PROTOCOL_LABEL } from './AboutModal';
+import AboutModal, { APP_VERSION } from './AboutModal';
+import TermsModal from './TermsModal';
 import AttachmentPreview, { Attachment, ComposerAttachmentPreview, formatMiB } from './AttachmentPreview';
-import Preferences, { FontSizeMode, ThemeMode } from './Preferences';
+import Preferences, { FontSizeMode, passwordStrength, ThemeMode } from './Preferences';
 import VideoRecorderModal from './VideoRecorderModal';
 import Usb from './Usb';
 import Contacts from './Contacts';
@@ -55,7 +56,7 @@ const folders: Record<string, string> = {
   INBOX: '收件箱',
   OUTBOX: '待发队列',
   SENT: '已发送',
-  PUBLIC: 'Public 广场',
+  PUBLIC: '公共广场',
 };
 
 const mime: Record<string, string> = {
@@ -110,31 +111,19 @@ function Delivery({ mail, resolve }: { mail: Mail; resolve: (fp: string, fallbac
   );
 }
 
-function passwordStrength(pw: string): { level: 'weak' | 'fair' | 'strong'; label: string; pct: number } {
-  if (!pw || pw.length < 8 || new Set(pw).size < 2) {
-    return { level: 'weak', label: '弱（至少 8 位）', pct: pw ? 30 : 0 };
-  }
-  let score = 1;
-  if (pw.length >= 12) score++;
-  if (/[a-z]/.test(pw) && /[A-Z]/.test(pw)) score++;
-  if (/\d/.test(pw)) score++;
-  if (/[^a-zA-Z0-9\s]/.test(pw)) score++;
-  if (score >= 4) return { level: 'strong', label: '强', pct: 100 };
-  if (score >= 2) return { level: 'fair', label: '中', pct: 66 };
-  return { level: 'weak', label: '弱（建议混合字母、数字或符号）', pct: 35 };
-}
-
 function Login({
   theme,
   lockReason,
   onToggleTheme,
   onOpenAbout,
+  onOpenTerms,
   onLogin,
 }: {
   theme: ThemeMode;
   lockReason: string;
   onToggleTheme: () => void;
   onOpenAbout: () => void;
+  onOpenTerms: () => void;
   onLogin: (name: string, previousFailures?: number) => void;
 }) {
   const [accounts, setAccounts] = useState<string[]>([]);
@@ -142,6 +131,7 @@ function Login({
   const [password, setPassword] = useState('');
   const [confirmation, setConfirmation] = useState('');
   const [create, setCreate] = useState(false);
+  const [agreedTerms, setAgreedTerms] = useState(false);
   const [busy, setBusy] = useState(false);
   const [cooldown, setCooldown] = useState(0);
   const cooldownUntilRef = useRef(0);
@@ -200,6 +190,10 @@ function Login({
   async function submit(e: React.FormEvent) {
     e.preventDefault();
     setError('');
+    if (create && !agreedTerms) {
+      setError('请先阅读并勾选同意《使用协议与免责声明》');
+      return;
+    }
     if (create && password !== confirmation) {
       setError('两次输入的密码不一致');
       return;
@@ -305,6 +299,22 @@ function Login({
             />
           </label>
         )}
+        {create && (
+          <div className="terms-agree-row">
+            <label className="terms-check-label">
+              <input
+                id="agree-terms-checkbox"
+                type="checkbox"
+                checked={agreedTerms}
+                onChange={e => setAgreedTerms(e.target.checked)}
+              />
+              <span>我已阅读并同意</span>
+            </label>
+            <button type="button" className="inline-link-btn" onClick={onOpenTerms}>
+              《使用协议与免责声明》
+            </button>
+          </div>
+        )}
         {!create && cooldown > 0 && (
           <div className="login-cooldown" role="status">
             密码错误次数过多，请等待 <b>{cooldown}</b> 秒后再试
@@ -315,7 +325,11 @@ function Login({
             {error}
           </p>
         )}
-        <button className="primary" data-label={create ? '确认创建' : '登录'} disabled={busy || (!create && cooldown > 0)}>
+        <button
+          className="primary"
+          data-label={create ? '确认创建' : '登录'}
+          disabled={busy || (create && !agreedTerms) || (!create && cooldown > 0)}
+        >
           {create ? '确认创建' : cooldown > 0 ? `登录（冷却 ${cooldown}s）` : '登录'}
         </button>
         <button
@@ -328,6 +342,7 @@ function Login({
             setCooldown(0);
             setConfirmation('');
             setPassword('');
+            setAgreedTerms(false);
           }}
         >
           {create ? '返回登录' : '创建账号'}
@@ -369,6 +384,7 @@ function Mailbox({
   onChangeFontSize,
   onChangeAutoLock,
   onOpenAbout,
+  onOpenTerms,
   onLock,
 }: {
   account: string;
@@ -381,6 +397,7 @@ function Mailbox({
   onChangeFontSize: (next: FontSizeMode) => void;
   onChangeAutoLock: (minutes: number) => void;
   onOpenAbout: () => void;
+  onOpenTerms: () => void;
   onLock: (reason?: string) => void;
 }) {
   const [folder, setFolder] = useState('INBOX');
@@ -403,6 +420,7 @@ function Mailbox({
   const [panel, setPanel] = useState('mail');
   const [admin, setAdmin] = useState(false);
   const [role, setRole] = useState('FIREFLY_NODE');
+  const [confirmCoreOpen, setConfirmCoreOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [counts, setCounts] = useState<Counts>({
     inbox: 0,
@@ -742,7 +760,7 @@ function Mailbox({
       if (hasVideo) throw Error('公共邮件禁止附带视频文件');
       if (usedBytes > limitBytes) throw Error('公共邮件附件与内容总量超过 2 MiB 上限');
     } else if (usedBytes > limitBytes) {
-      throw Error('私信附件与正文编码后总量超过 20 MiB 上限');
+      throw Error('加密私信附件与正文编码后总量超过 20 MiB 上限');
     }
 
     await invoke('send_message', {
@@ -923,7 +941,7 @@ function Mailbox({
         <div className="topbar-status">
           <span className={`badge ${role === 'CORE_NODE' ? 'badge-core' : 'badge-firefly'}`}>
             <span className="role-dot" />
-            {role === 'CORE_NODE' ? '核心节点' : '萤火节点'}
+            {role === 'CORE_NODE' ? '骨干节点' : '萤火节点'}
           </span>
           <div className="account-meta">
             <strong>
@@ -1016,10 +1034,10 @@ function Mailbox({
           </div>
 
           <div className="nav-group">
-            <h3>社区公共频道</h3>
+            <h3>社区广场</h3>
             <button
               type="button"
-              data-label="Public 广场"
+              data-label="公共广场"
               className={`nav-btn ${panel === 'mail' && folder === 'PUBLIC' ? 'chosen' : ''}`}
               onClick={() => {
                 go('mail');
@@ -1032,7 +1050,7 @@ function Mailbox({
                 }
               }}
             >
-              <span className="nav-btn-label">Public 广场</span>
+              <span className="nav-btn-label">公共广场</span>
               {counts.public > 0 && <span className="nav-count">{counts.public}</span>}
             </button>
           </div>
@@ -1092,8 +1110,6 @@ function Mailbox({
           </div>
 
           <div className="sidebar-foot">
-            <div>全离线本地加密存储</div>
-            <div>协议 {PROTOCOL_LABEL}</div>
             <button
               type="button"
               className="version-btn"
@@ -1101,6 +1117,14 @@ function Mailbox({
               onClick={onOpenAbout}
             >
               版本 {APP_VERSION} · 项目简介
+            </button>
+            <button
+              type="button"
+              className="version-btn"
+              data-label="使用协议与免责声明"
+              onClick={onOpenTerms}
+            >
+              使用协议与免责声明
             </button>
           </div>
         </nav>
@@ -1117,12 +1141,12 @@ function Mailbox({
             </div>
             {folder === 'OUTBOX' && (
               <p className="muted" style={{ margin: '0 0 8px', fontSize: '0.8rem', lineHeight: 1.35 }}>
-                尚未同步写入 U 盘的私信，插盘双向同步后自动移出
+                尚未同步写入 U 盘的加密私信，插盘双向同步后自动移出
               </p>
             )}
             <input
               aria-label="搜索邮件"
-              placeholder="搜索主题、备注、发/收件人或短 ID"
+              placeholder="搜索主题、备注、发/收件人或短码"
               value={query}
               onChange={e => setQuery(e.target.value)}
             />
@@ -1172,7 +1196,7 @@ function Mailbox({
                   </div>
                   <div className="mail-row-subject">{m.body.subject || '无主题'}</div>
                   <div className="mail-row-foot">
-                    <span>{m.kind === 'PUBLIC' ? 'Public 广播' : '加密私信'}</span>
+                    <span>{m.kind === 'PUBLIC' ? '公共邮件' : '加密私信'}</span>
                     <span>
                       {m.body.attachments.length ? `📎 ${m.body.attachments.length} ` : ''}
                       {totalCount > 0 ? `确认 ${confirmedCount}/${totalCount}` : ''}
@@ -1337,7 +1361,7 @@ function Mailbox({
                     <input
                       aria-label="搜索传递报告"
                       className="field-input"
-                      placeholder="搜索主题、收件人备注或短 ID..."
+                      placeholder="搜索主题、收件人备注或短码..."
                       value={reportQuery}
                       onChange={e => setReportQuery(e.target.value)}
                     />
@@ -1405,6 +1429,10 @@ function Mailbox({
                   value={role}
                   onChange={e => {
                     const nextRole = e.target.value;
+                    if (nextRole === 'CORE_NODE' && role !== 'CORE_NODE') {
+                      setConfirmCoreOpen(true);
+                      return;
+                    }
                     run(async () => {
                       await invoke('set_role', { role: nextRole });
                       setRole(nextRole);
@@ -1412,8 +1440,8 @@ function Mailbox({
                     });
                   }}
                 >
-                  <option value="FIREFLY_NODE">萤火节点（居民终端 · 仅收发绑定身份与公共频道）</option>
-                  <option value="CORE_NODE">核心节点（社区集散站 · 全量汇聚与转发）</option>
+                  <option value="FIREFLY_NODE">萤火节点（居民终端 · 仅收发绑定身份与公共邮件）</option>
+                  <option value="CORE_NODE">骨干节点（社区集散站 · 全量汇聚与转发）</option>
                 </select>
               </div>
               <AdminPolicy />
@@ -1647,7 +1675,7 @@ function Mailbox({
                       {renderBadge(selected.sender.pk_fp)}
                       {!isSelectedSenderMine && !isSelectedSenderKnown && (
                         <span className="muted" style={{ fontSize: '0.78rem' }}>
-                          （来信昵称未经签名，请以本地备注与短 ID 核验为准）
+                          （来信昵称未经签名，请以本地备注与短码核验为准）
                         </span>
                       )}
                     </>
@@ -1758,6 +1786,55 @@ function Mailbox({
 
       <HelpModal topic={helpTopic} onClose={() => setHelpTopic(null)} />
 
+      {confirmCoreOpen && (
+        <div
+          className="overlay"
+          onClick={e => {
+            if (e.target === e.currentTarget && !busy) setConfirmCoreOpen(false);
+          }}
+        >
+          <section className="card" role="alertdialog" aria-modal="true" aria-labelledby="core-role-warn-title">
+            <h2 id="core-role-warn-title">切换为「骨干节点」最低硬件与介质要求</h2>
+            <p>
+              「骨干节点」将全量接收并中转所有未签收邮件，并支持单次最高 <strong>2 GiB</strong> 骨干 U 盘快照交换：
+            </p>
+            <ul style={{ margin: '8px 0 14px', paddingLeft: 20, lineHeight: 1.65 }}>
+              <li>
+                <strong>最低电脑内存要求：至少 8 GB 物理内存</strong>（同步大快照时需校验并驻留整批载荷，低内存老旧设备可能卡顿或溢出）；
+              </li>
+              <li>
+                <strong>骨干 U 盘空间与格式：</strong>因双代原子提交机制，建议为骨干 U 盘保留至少 <strong>6–8 GiB</strong> 可用空间，且使用跨平台 <strong>exFAT</strong> 格式（禁用 NTFS）。
+              </li>
+            </ul>
+            <div className="modal-actions">
+              <button
+                type="button"
+                className="secondary"
+                disabled={busy}
+                onClick={() => setConfirmCoreOpen(false)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="primary"
+                disabled={busy}
+                onClick={() =>
+                  run(async () => {
+                    await invoke('set_role', { role: 'CORE_NODE' });
+                    setRole('CORE_NODE');
+                    setConfirmCoreOpen(false);
+                    notify('节点类型已切换为骨干节点');
+                  })
+                }
+              >
+                了解要求，确认切换为骨干节点
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
+
       {toast && (
         <div className="toast" role="status">
           {toast}
@@ -1772,6 +1849,7 @@ function App() {
   const [previousFailures, setPreviousFailures] = useState(0);
   const [lockReason, setLockReason] = useState('');
   const [aboutOpen, setAboutOpen] = useState(false);
+  const [termsOpen, setTermsOpen] = useState(false);
   const [theme, setTheme] = useState<ThemeMode>(
     () => (localStorage.getItem('ff_theme') === 'dark' ? 'dark' : 'light'),
   );
@@ -1857,6 +1935,7 @@ function App() {
           onChangeFontSize={updateFontSize}
           onChangeAutoLock={updateAutoLock}
           onOpenAbout={() => setAboutOpen(true)}
+          onOpenTerms={() => setTermsOpen(true)}
           onLock={reason => {
             setAccount('');
             setPreviousFailures(0);
@@ -1869,6 +1948,7 @@ function App() {
           lockReason={lockReason}
           onToggleTheme={() => updateTheme(theme === 'dark' ? 'light' : 'dark')}
           onOpenAbout={() => setAboutOpen(true)}
+          onOpenTerms={() => setTermsOpen(true)}
           onLogin={(name, fails = 0) => {
             setLockReason('');
             setPreviousFailures(fails);
@@ -1877,6 +1957,7 @@ function App() {
         />
       )}
       <AboutModal open={aboutOpen} onClose={() => setAboutOpen(false)} />
+      <TermsModal open={termsOpen} onClose={() => setTermsOpen(false)} />
     </>
   );
 }

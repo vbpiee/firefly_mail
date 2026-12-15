@@ -10,8 +10,8 @@ type QrCheckState = { matched: boolean; fp: string; nickname: string; message: s
 
 const METHOD_LABELS: Record<string, string> = {
   QR_PHOTO: '回传二维码照片核对',
-  VERIFY_CODE: '20 位核验确认码（100-bit）',
-  IN_PERSON_WORDS: '短 ID + 四词人工核对',
+  VERIFY_CODE: 'VRF 确认码（100-bit）',
+  IN_PERSON_WORDS: '短码 + 四个核验词人工核对',
   MANUAL_UNVERIFY: '手动取消核验',
   MANUAL: '手动核验',
 };
@@ -159,14 +159,14 @@ export default function Contacts({
     setError('');
     const normalized = code.trim().toUpperCase();
     if (!normalized) {
-      setError('请输入手机核验确认码');
+      setError('请输入 VRF 确认码');
       return;
     }
     try {
       if ((await verifyCode(card.pk_fp)) !== normalized) {
-        throw Error('核验确认码不匹配，请仔细核对 20 位确认码（100-bit）');
+        throw Error('VRF 确认码不匹配，请仔细核对 20 位编码（100-bit）');
       }
-      await commitVerification('VERIFY_CODE', '20 位核验确认码一致，已升级为「已当面核验」');
+      await commitVerification('VERIFY_CODE', 'VRF 确认码一致，已升级为「已当面核验」');
     } catch (e) {
       setError(String(e));
     }
@@ -180,7 +180,7 @@ export default function Contacts({
       return;
     }
     try {
-      await commitVerification('IN_PERSON_WORDS', '已完成短 ID 与四词当面核对，已升级为「已当面核验」');
+      await commitVerification('IN_PERSON_WORDS', '已完成短码与四个核验词当面核对，已升级为「已当面核验」');
     } catch (e) {
       setError(String(e));
     }
@@ -273,7 +273,7 @@ export default function Contacts({
       <div className="page-header">
         <div>
           <h2>联系人与核验</h2>
-          <p className="sub">按当前账号严格隔离，支持二维码照片比对、20 位确认码（100-bit）与短 ID + 四词防误点核验</p>
+          <p className="sub">按当前账号严格隔离，支持二维码照片比对、VRF 确认码（100-bit）与短码 + 核验词当面核对</p>
         </div>
         <div className="page-actions">
           <HelpButton onClick={() => onOpenHelp('contacts')} label="核验帮助" />
@@ -301,7 +301,7 @@ export default function Contacts({
           <div className="public-address">
             <div>
               <strong>Public</strong>
-              <div className="muted" style={{ fontSize: 12 }}>社区公共广播固定收件人</div>
+              <div className="muted" style={{ fontSize: 12 }}>公共广场固定收件人</div>
             </div>
             <button type="button" className="soft-btn" onClick={writePublic}>
               新建公共邮件
@@ -310,7 +310,7 @@ export default function Contacts({
 
           <input
             className="field-input"
-            placeholder="搜索联系人昵称、备注或短 ID..."
+            placeholder="搜索联系人昵称、备注或短码..."
             value={search}
             onChange={e => setSearch(e.target.value)}
           />
@@ -318,7 +318,7 @@ export default function Contacts({
           {!filtered.length && (
             <div className="card-box tinted">
               <p className="muted" style={{ margin: 0, fontSize: 13 }}>
-                暂无联系人，可从「Public 广场」导入或点击右上角「+ 导入名片」。
+                暂无联系人，可从「公共广场」导入或点击右上角「+ 导入名片」。
               </p>
             </div>
           )}
@@ -549,16 +549,16 @@ export default function Contacts({
                         )}
                       </div>
 
-                      {/* 方式 2：手机 20 位核验确认码（独立确认按钮） */}
+                      {/* 方式 2：VRF 确认码（独立确认按钮） */}
                       <div className="verify-method-card" data-verify-method="code">
                         <div className="verify-method-head">
-                          <strong>方式二 · 手机 20 位核验确认码（100-bit）</strong>
+                          <strong>方式二 · VRF 确认码（100-bit）</strong>
                           <span className="muted" style={{ fontSize: '0.8rem' }}>通过 verify.html 离线对照生成</span>
                         </div>
                         <div className="verify-method-row">
                           <input
                             className="field-input mono"
-                            aria-label="手机核验确认码"
+                            aria-label="VRF 确认码"
                             value={code}
                             placeholder="VRF-XXXX-XXXX-XXXX-XXXX-XXXX"
                             onChange={e => setCode(e.target.value)}
@@ -569,7 +569,7 @@ export default function Contacts({
                             disabled={!code.trim()}
                             onClick={confirmVerifyCode}
                           >
-                            确认码核验
+                            VRF 确认码核验
                           </button>
                         </div>
                       </div>
@@ -577,40 +577,50 @@ export default function Contacts({
                       {/* 方式 3：当面核对防误点解锁（短码 + 四个核验词共 5 项） */}
                       <div className="verify-method-card" data-verify-method="in-person">
                         <div className="verify-method-head">
-                          <strong>方式三 · 当面核对短码与四个提示词（防误点校验）</strong>
+                          <strong>方式三 · 当面核对短码与四个核验词</strong>
                           <span className="muted" style={{ fontSize: '0.8rem' }}>
                             已解锁 <b>{unlockedCount} / 5</b> 项
                           </span>
                         </div>
-                        <p className="muted" style={{ margin: '0 0 8px', fontSize: '0.82rem' }}>
+                        <p className="muted" style={{ margin: '0 0 10px', fontSize: '0.84rem' }}>
                           请与对方口头逐项核对无误后，依次点击下方全部 5 个校验项将其解锁，方可点击「确认已当面核验」：
                         </p>
-                        <div className="verify-pills">
-                          <button
-                            type="button"
-                            className={`verify-pill mono ${shortUnlocked ? 'unlocked' : ''}`}
-                            aria-pressed={shortUnlocked}
-                            onClick={() => setShortUnlocked(v => !v)}
-                          >
-                            {shortUnlocked ? '✓' : '🔒'} 短码 · {shortId(card.pk_fp)}
-                          </button>
-                          {words.map((word, idx) => (
-                            <button
-                              key={`${word}-${idx}`}
-                              type="button"
-                              className={`verify-pill ${wordsUnlocked[idx] ? 'unlocked' : ''}`}
-                              aria-pressed={wordsUnlocked[idx]}
-                              onClick={() =>
-                                setWordsUnlocked(old => {
-                                  const next: [boolean, boolean, boolean, boolean] = [...old];
-                                  next[idx] = !next[idx];
-                                  return next;
-                                })
-                              }
-                            >
-                              {wordsUnlocked[idx] ? '✓' : '🔒'} 词{idx + 1} · {word}
-                            </button>
-                          ))}
+                        <div className="verify-rows">
+                          <div className="verify-row">
+                            <span className="verify-row-label">短码</span>
+                            <div className="verify-pills">
+                              <button
+                                type="button"
+                                className={`verify-pill verify-pill-lg mono ${shortUnlocked ? 'unlocked' : ''}`}
+                                aria-pressed={shortUnlocked}
+                                onClick={() => setShortUnlocked(v => !v)}
+                              >
+                                {shortUnlocked ? '✓' : '🔒'} {shortId(card.pk_fp)}
+                              </button>
+                            </div>
+                          </div>
+                          <div className="verify-row">
+                            <span className="verify-row-label">核验词</span>
+                            <div className="verify-pills">
+                              {words.map((word, idx) => (
+                                <button
+                                  key={`${word}-${idx}`}
+                                  type="button"
+                                  className={`verify-pill verify-pill-lg ${wordsUnlocked[idx] ? 'unlocked' : ''}`}
+                                  aria-pressed={wordsUnlocked[idx]}
+                                  onClick={() =>
+                                    setWordsUnlocked(old => {
+                                      const next: [boolean, boolean, boolean, boolean] = [...old];
+                                      next[idx] = !next[idx];
+                                      return next;
+                                    })
+                                  }
+                                >
+                                  {wordsUnlocked[idx] ? '✓' : '🔒'} {word}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
                         </div>
                         <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 10 }}>
                           <button

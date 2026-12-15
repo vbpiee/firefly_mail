@@ -76,7 +76,7 @@ export default function Recipients({
         <input
           id="address-search"
           autoComplete="off"
-          placeholder="点击选择联系人、输入昵称/备注/短 ID，或粘贴 FFCARD:// 名片"
+          placeholder="点击选择联系人、输入昵称/备注/短码，或粘贴 FFCARD:// 名片"
           value={query}
           onFocus={() => setOpen(true)}
           onClick={() => setOpen(true)}
