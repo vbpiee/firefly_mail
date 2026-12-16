@@ -1,5 +1,7 @@
 # 萤火之光 · Firefly Mail (`rc1.5`)
 
+> **语言与文档导航**：**中文 README** · [English README](README_EN.md) · [用户使用手册（中文）](USER_GUIDE.md)
+
 **萤火之光（Firefly Mail）** 是一款完全离线、无中心服务器的分布式 **U 盘接力社区传信桌面应用**。最新体系结构详见《[v4.0 架构书](firefly_mail_architecture_v4.md)》（历史归档基线见《[v3.2 架构书](firefly_mail_architecture_v3.2.md)》及 [v3.1 变更说明](firefly_mail_v3.1_changes.md)，协议 `ffusb/3.1 · v=31`），适用于开发学习、离线通信研究及极端断网环境测试。
 
 > 假设在一个互联网与无线电通信完全消失的世界中，你我依靠 U 盘接力传递交换信息、发布求助与动态。使相隔异地的家人、朋友也能彼此看见。让每一个志愿节点如同黑夜中的萤火虫，带来安全、可靠的微光连接。愿「萤火之光」伴你身边，希望永在！
