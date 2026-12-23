@@ -20,9 +20,12 @@ use zeroize::Zeroize;
 pub struct SyncSummary {
     pub generation: u64,
     pub received: usize,
+    pub public_received: usize,
+    pub admitted: usize,
     pub sent: usize,
     pub expired_pruned: usize,
     pub deferred: usize,
+    pub rejected_summary: String,
 }
 
 #[derive(Debug, Error)]
@@ -1201,7 +1204,7 @@ impl Node {
         )?;
         if header.recipient_type == "PUBLIC" {
             tx.execute(
-                "INSERT INTO public_arrivals VALUES(?1,?2)",
+                "INSERT OR IGNORE INTO public_arrivals VALUES(?1,?2)",
                 params![header.mail_id, now],
             )?;
         }
@@ -1784,6 +1787,9 @@ impl Node {
                             global_untrusted = global_untrusted.saturating_add(1);
                         }
                         report.accepted += 1;
+                        if h.recipient_type == "PUBLIC" {
+                            report.public_accepted += 1;
+                        }
                     }
                     Ok(false) => report.existing += 1,
                     Err(NodeError::Denied(reason)) => *report.rejected.entry(reason).or_default() += 1,
@@ -2574,21 +2580,31 @@ impl Node {
         } else {
             String::new()
         };
+        let total_received = count.saturating_add(admission.public_accepted);
+        let rejected_summary = admission
+            .rejected
+            .iter()
+            .map(|(reason, cnt)| format!("{reason} {cnt}"))
+            .collect::<Vec<_>>()
+            .join(" · ");
         self.save_report(
             session,
             now,
             &format!(
                 "U盘 {} 第 {} 代，{admission}，发送 {} 封，接收 {} 封{prune_note}{defer_note}",
-                old_config.usb_uuid, commit.generation, sent, count
+                old_config.usb_uuid, commit.generation, sent, total_received
             ),
         )?;
         on_progress(100, "双向同步完成");
         Ok(SyncSummary {
             generation: commit.generation,
-            received: count,
+            received: total_received,
+            public_received: admission.public_accepted,
+            admitted: admission.accepted,
             sent,
             expired_pruned,
             deferred,
+            rejected_summary,
         })
     }
 }
@@ -3795,6 +3811,94 @@ mod rc1_regression_tests {
             out
         };
         assert_eq!(relay_on_d.len(), 7);
+        Ok(())
+    }
+
+    #[test]
+    fn v101_firefly_public_mail_via_firefly_usb_reaches_core_node() -> anyhow::Result<()> {
+        let now = 1_750_000_000u64;
+        let ttl = now + 7 * 86400;
+
+        let firefly = Node::memory()?;
+        let core = Node::memory()?;
+
+        let ff_acct = firefly.create_account("ff", "alice", "StrongPass#1")?;
+        let ff_id = firefly.create_identity_with_seed(&ff_acct, "AliceFF")?;
+        let mut ff_sec = firefly.identity_secret(&ff_acct, &ff_id.pk_fp)?;
+        let ff_sk = ed25519_dalek::SigningKey::from_bytes(&ff_sec[..32].try_into().unwrap());
+        ff_sec.zeroize();
+
+        let core_acct = core.create_account("core", "admin", "StrongPass#2")?;
+        core.set_node_role(&core_acct, "CORE_NODE")?;
+
+        // Firefly node sends a PUBLIC mail (Core node has never seen AliceFF before).
+        let body = protocol::Body {
+            subject: "社区停水通知".into(),
+            body_markdown: "今晚 20:00 停水两小时，请提前储水。".into(),
+            reply_to_id: None,
+            tags: vec![],
+            attachments: vec![],
+        };
+        let (hdr, payload) = protocol::create_mail(&ff_id, &ff_sk, &[], &body, now, ttl, "NORMAL")?;
+        firefly.compose(&ff_acct, &hdr, &payload, &body, now)?;
+
+        // Firefly node initializes its Firefly USB (bound to ff_id) and syncs.
+        let ff_usb = tempfile::tempdir()?;
+        let ff_usb_cfg = UsbConfig::signed(
+            &ed25519_dalek::SigningKey::from_bytes(&[77; 32]),
+            "FIREFLY_NODE",
+            1,
+            vec![ff_id.pk_fp.clone()],
+        )?;
+        media::publish(
+            ff_usb.path(),
+            None,
+            Some(&serde_jcs::to_vec(&ff_usb_cfg)?),
+            &Snapshot::default(),
+            true,
+            || true,
+        )?;
+        let s_ff = firefly.sync_volume_detailed(&ff_acct, ff_usb.path(), now + 10)?;
+        assert_eq!(s_ff.sent, 1);
+
+        // Backbone node runs exact desktop flow: recover_meta -> remember_volume_meta -> scan_next_batch -> sync_volume_detailed.
+        let meta = media::recover_meta(ff_usb.path())?;
+        core.check_volume_access(&core_acct, &meta.config)?;
+        core.remember_volume_meta(&meta.commit, &meta.config, &meta.config_bytes)?;
+        assert!(core.scan_next_batch(ff_usb.path(), &meta.commit)?);
+
+        let s_core = core.sync_volume_detailed(&core_acct, ff_usb.path(), now + 20)?;
+        assert_eq!(s_core.admitted, 1);
+        assert_eq!(s_core.public_received, 1);
+        assert_eq!(s_core.received, 1);
+        assert!(s_core.rejected_summary.is_empty());
+
+        let pub_list = core.public_mail(now + 25)?;
+        assert_eq!(pub_list.len(), 1);
+        assert_eq!(pub_list[0].0.mail_id, hdr.mail_id);
+        assert_eq!(pub_list[0].1.pk_fp, ff_id.pk_fp);
+        assert_eq!(pub_list[0].2.subject, "社区停水通知");
+
+        // Backbone node can also relay that PUBLIC mail onto its Backbone USB.
+        let core_usb = tempfile::tempdir()?;
+        let core_usb_cfg = UsbConfig::signed(
+            &ed25519_dalek::SigningKey::from_bytes(&[78; 32]),
+            "CORE_NODE",
+            1,
+            vec![],
+        )?;
+        media::publish(
+            core_usb.path(),
+            None,
+            Some(&serde_jcs::to_vec(&core_usb_cfg)?),
+            &Snapshot::default(),
+            true,
+            || true,
+        )?;
+        core.authorize_core(&core_acct, &core_usb_cfg.usb_uuid)?;
+        let s_relay = core.sync_volume_detailed(&core_acct, core_usb.path(), now + 30)?;
+        assert_eq!(s_relay.sent, 1);
+        assert!(media::recover(core_usb.path())?.snapshot.payloads.contains_key(&hdr.mail_id));
         Ok(())
     }
 }

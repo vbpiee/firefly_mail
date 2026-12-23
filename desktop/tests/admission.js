@@ -87,7 +87,7 @@ async function runAcceptance(fixture) {
   try {
     step='登录页项目简介、使用协议勾选与注册密码确认'; trace(step);
     await click('项目简介');
-    await until(()=>q('[role=dialog]')?.textContent.includes('rc1.5') && q('[role=dialog]')?.textContent.includes('PolyForm Noncommercial 1.0.0') && q('[role=dialog]')?.textContent.includes('愿「萤火之光」伴你身边，希望永在！'),'登录页项目简介弹窗');
+    await until(()=>q('[role=dialog]')?.textContent.includes('1.0.1') && q('[role=dialog]')?.textContent.includes('PolyForm Noncommercial 1.0.0') && q('[role=dialog]')?.textContent.includes('愿「萤火之光」伴你身边，希望永在！'),'登录页项目简介弹窗');
     await click('关闭');
     await click('创建账号');
     if(!button('确认创建')?.disabled) throw Error('未勾选使用协议时不应允许创建账号');
@@ -240,6 +240,12 @@ async function runAcceptance(fixture) {
     await click('新建邮件');
     if(!button('发送').disabled || !q('#address-search'))throw Error('空收件人仍可发送');
     if(!q('.capacity-bar-wrap')?.textContent.includes('MiB') || !button('录制视频')) throw Error('写信页缺少剩余 MiB 空间或录制视频按钮');
+    await click('录制视频');
+    await until(()=>button('切换摄像头') && q('[role=dialog]')?.textContent.includes('录制加密视频'),'打开音视频录制弹窗');
+    await click('切换摄像头');
+    await until(()=>q('.recorder-stage-audio') && q('[aria-label="选择摄像头"]')?.disabled,'手动关闭摄像头切换至纯音频录制模式');
+    await click('取消');
+    await until(()=>!q('.modal-video'),'关闭录制弹窗');
     if(!q('.ttl-select-wrap select')) throw Error('写信页缺少投递有效期选择');
     const [myId]=await invoke('identities');
     await denied('send_message',{sender:myId.pk_fp,recipient:'',subject:'',text:'test',kind:'DIRECT'},'加密私信须选择收件人');
@@ -488,7 +494,7 @@ async function runAcceptance(fixture) {
     await fill('article select','15');
 
     // Verify sidebar footer buttons (version/about + terms modal, static lines removed)
-    if(!q('.version-btn')?.textContent.includes('rc1.5')) throw Error('左下角版本号未显示 rc1.5');
+    if(!q('.version-btn')?.textContent.includes('1.0.1')) throw Error('左下角版本号未显示 1.0.1');
     const sidebarFootText = q('.sidebar-foot')?.textContent || '';
     if(sidebarFootText.includes('全离线本地加密存储') || sidebarFootText.includes('协议 ffusb/3.1')) {
       throw Error('左下角不应再展示静态协议/存储说明文字');
