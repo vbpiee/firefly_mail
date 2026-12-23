@@ -1,6 +1,6 @@
 import appIconUrl from './assets/app-icon.png';
 
-export const APP_VERSION = 'rc1.5';
+export const APP_VERSION = '1.0.1';
 export const PROTOCOL_LABEL = 'ffusb/3.1 · v=31';
 
 export default function AboutModal({

@@ -350,8 +350,13 @@ async fn usb_receive(
         if node.clock_is_trusted(now).unwrap_or(false) {
             let _ = node.gc(now, true);
         }
+        let pub_note = if report.public_accepted > 0 {
+            format!("，公共广场新收 {} 封", report.public_accepted)
+        } else {
+            String::new()
+        };
         let note = format!(
-            "从 {} 的第 {} 代接收，{report}，本账号新收 {} 封",
+            "从 {} 的第 {} 代接收，{report}，本账号新收 {} 封{pub_note}",
             found.config.usb_uuid, found.commit.generation, count
         );
         node.save_report(session, now, &note)
@@ -415,13 +420,24 @@ async fn usb_sync(
                 emit_usb_progress(&window, pct.max(25), label);
             })
             .map_err(|e| e.to_string())?;
+        let relay_extra = summary.admitted.saturating_sub(summary.received);
+        let relay_note = if relay_extra > 0 {
+            format!("（另入池中转 {} 封）", relay_extra)
+        } else {
+            String::new()
+        };
+        let reject_note = if !summary.rejected_summary.is_empty() {
+            format!("（拒收：{}）", summary.rejected_summary)
+        } else {
+            String::new()
+        };
         let defer_note = if summary.deferred > 0 {
             format!("（容量预算暂缓携带 {} 封）", summary.deferred)
         } else {
             String::new()
         };
         Ok(format!(
-            "已提交第 {} 代，发送 {} 封，接收 {} 封{defer_note}",
+            "已提交第 {} 代，发送 {} 封，接收 {} 封{relay_note}{reject_note}{defer_note}",
             summary.generation, summary.sent, summary.received
         ))
     })

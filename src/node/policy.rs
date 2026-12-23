@@ -256,6 +256,7 @@ impl Node {
 #[derive(Default, Debug)]
 pub struct ImportReport {
     pub accepted: usize,
+    pub public_accepted: usize,
     pub existing: usize,
     pub rejected: BTreeMap<&'static str, usize>,
 }

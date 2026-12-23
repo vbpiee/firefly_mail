@@ -1,6 +1,6 @@
 # 萤火之光（Firefly Mail）用户使用手册
 
-> 适用版本：`rc1.5`（macOS / Windows / Linux 桌面客户端）  
+> 适用版本：`v1.0.1`（macOS / Windows / Linux 桌面客户端）  
 > 相关文档：[中文 README](README.md) · [English README](README_EN.md)
 
 ---

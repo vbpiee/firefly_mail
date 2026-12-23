@@ -1585,7 +1585,7 @@ function Mailbox({
                       data-label="录制视频"
                       onClick={() => setRecorderOpen(true)}
                     >
-                      🎥 录制视频
+                      🎥 录制视频/音频
                     </button>
                   )}
                 </div>
