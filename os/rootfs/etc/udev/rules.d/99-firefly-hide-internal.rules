@@ -1,0 +1,7 @@
+# Hide internal SATA/ATA/NVMe/VirtIO system disks from udisks2 and PCManFM.
+# Only USB removable storage (ID_BUS=="usb") is exposed for Firefly relay USB workflow.
+SUBSYSTEM=="block", ENV{ID_BUS}=="ata", ENV{UDISKS_IGNORE}="1"
+SUBSYSTEM=="block", ENV{ID_BUS}=="nvme", ENV{UDISKS_IGNORE}="1"
+SUBSYSTEM=="block", DRIVERS=="virtio_blk", ENV{UDISKS_IGNORE}="1"
+SUBSYSTEM=="block", ENV{ID_FS_TYPE}=="swap", ENV{UDISKS_IGNORE}="1"
+SUBSYSTEM=="block", ENV{ID_FS_TYPE}=="swsuspend", ENV{UDISKS_IGNORE}="1"

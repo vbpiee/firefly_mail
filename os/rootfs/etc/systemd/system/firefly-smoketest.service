@@ -1,0 +1,13 @@
+[Unit]
+Description=Firefly Mail OS CI Headless QEMU Smoke Test
+ConditionKernelCommandLine=firefly.smoketest=1
+After=firefly-early-storage.service firefly-airgap.service multi-user.target
+
+[Service]
+Type=oneshot
+StandardOutput=journal+console
+StandardError=journal+console
+ExecStart=/usr/local/libexec/firefly-smoketest
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Persist current UTC timestamp on clean shutdown (only when host storage is rw
+# and no hibernation guard was tripped).
+
+if [ -e /run/firefly/hibernation-blocked ] || [ -e /run/firefly/storage-error ]; then
+  exit 0
+fi
+
+if [ -d /var/lib/firefly-state ] && [ -w /var/lib/firefly-state ]; then
+  NOW_EPOCH="$(date -u +%s)"
+  # Only persist sane timestamps (>= 2025-01-01)
+  if [ "$NOW_EPOCH" -ge 1735689600 ]; then
+    TMP_FILE="/var/lib/firefly-state/.clock.epoch.tmp"
+    printf '%s\n' "$NOW_EPOCH" > "$TMP_FILE"
+    mv -f "$TMP_FILE" /var/lib/firefly-state/clock.epoch
+  fi
+fi
+
+# Best-effort hardware RTC sync
+hwclock --systohc 2>/dev/null || true
+sync

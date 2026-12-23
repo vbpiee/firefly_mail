@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=电源与控制
+Comment=安全关机、重启或切换兼容显示模式
+Exec=/usr/local/bin/firefly-power-menu
+Icon=system-shutdown
+Terminal=false
+Categories=System;

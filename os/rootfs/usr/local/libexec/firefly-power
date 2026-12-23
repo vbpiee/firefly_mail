@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Root whitelisted helper invoked via sudo by `firefly` user.
+# Accepts ONLY exact `poweroff` or `reboot`.
+
+if [ "$#" -ne 1 ]; then
+  echo "Usage: firefly-power <poweroff|reboot>" >&2
+  exit 2
+fi
+
+ACTION="$1"
+case "$ACTION" in
+  poweroff|reboot)
+    /usr/local/libexec/firefly-clock-save || true
+    sync
+    exec systemctl "$ACTION"
+    ;;
+  *)
+    echo "Unsupported action: $ACTION" >&2
+    exit 2
+    ;;
+esac

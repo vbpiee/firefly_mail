@@ -1,0 +1,26 @@
+#!/bin/sh
+exec tail -n +3 "$0"
+# Firefly Mail OS (X61s HDD Dual-Boot) GRUB entries — managed by /firefly/uninstall.sh
+# NOTE: Intentionally omits `savedefault` so Manjaro remains the default boot OS.
+
+menuentry 'Firefly Mail OS (萤火之光独立系统)' --class firefly --class gnu-linux --class gnu --class os {
+	insmod part_msdos
+	insmod part_gpt
+	insmod ext2
+	search --no-floppy --fs-uuid --set=root __ROOT_UUID__
+	echo '正在加载 Firefly Mail OS 内核...'
+	linux /firefly/os/vmlinuz boot=live components live-media-path=/firefly/os noeject noprompt noswap noresume quiet firefly.data_uuid=__ROOT_UUID__ __SWAP_ARG__
+	echo '正在加载 Firefly Mail OS 初始化镜像...'
+	initrd /firefly/os/initrd.img
+}
+
+menuentry 'Firefly Mail OS (兼容显示模式 / 防 GMA X3100 花屏)' --class firefly --class gnu-linux --class gnu --class os {
+	insmod part_msdos
+	insmod part_gpt
+	insmod ext2
+	search --no-floppy --fs-uuid --set=root __ROOT_UUID__
+	echo '正在加载 Firefly Mail OS (兼容显示模式)...'
+	linux /firefly/os/vmlinuz boot=live components live-media-path=/firefly/os noeject noprompt noswap noresume quiet firefly.data_uuid=__ROOT_UUID__ __SWAP_ARG__ firefly.compat_gfx=1
+	echo '正在加载 Firefly Mail OS 初始化镜像...'
+	initrd /firefly/os/initrd.img
+}

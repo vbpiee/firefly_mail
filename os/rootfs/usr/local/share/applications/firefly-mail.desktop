@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=萤火之光
+GenericName=Firefly Mail
+Comment=离线 U 盘接力加密邮件客户端
+Exec=/usr/local/bin/firefly-launch
+Icon=firefly-mail
+Terminal=false
+Categories=Network;Email;

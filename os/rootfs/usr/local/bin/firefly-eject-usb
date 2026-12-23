@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Safely flush, unmount, and power-off removable USB relay drives.
+
+MOUNT_BASE="/media/${USER}"
+ROWS=()
+
+# Use lsblk -P (KEY="VALUE") to safely handle spaces in mountpoints/labels (e.g. "NO NAME")
+while IFS= read -r line; do
+  NAME="" MOUNTPOINT="" LABEL="" SIZE="" PKNAME="" TRAN=""
+  eval "$line"
+  [ -n "$MOUNTPOINT" ] || continue
+  case "$MOUNTPOINT" in
+    "$MOUNT_BASE"/*|/run/media/"$USER"/*)
+      ROWS+=("$NAME" "${LABEL:-未命名U盘}" "$SIZE" "$MOUNTPOINT")
+      ;;
+  esac
+done < <(lsblk -P -o NAME,MOUNTPOINT,LABEL,SIZE,PKNAME,TRAN -p 2>/dev/null || true)
+
+if [ "${#ROWS[@]}" -eq 0 ]; then
+  zenity --info \
+    --title="安全弹出 U 盘" \
+    --width=360 \
+    --text="当前没有检测到已挂载的可移动 U 盘。" 2>/dev/null || true
+  exit 0
+fi
+
+SELECTED="$(zenity --list \
+  --title="选择要安全弹出的 U 盘" \
+  --width=600 --height=300 \
+  --text="请选择同步完成的萤火 U 盘（将自动刷盘、卸载并断电）：" \
+  --column="设备" --column="卷标" --column="容量" --column="挂载目录" \
+  --print-column=1 \
+  "${ROWS[@]}" 2>/dev/null || true)"
+
+[ -n "$SELECTED" ] || exit 0
+
+# Determine parent disk for power-off
+PKNAME="$(lsblk -no PKNAME "$SELECTED" 2>/dev/null | head -n1 || true)"
+
+sync
+if ! ERR="$(udisksctl unmount -b "$SELECTED" 2>&1)"; then
+  zenity --error \
+    --title="卸载失败" \
+    --width=460 \
+    --text="无法卸载 ${SELECTED}，可能有文件或终端正在占用该 U 盘。\n请关闭占用该目录的文件管理器/同步任务后重试。\n\n${ERR}" 2>/dev/null || true
+  exit 1
+fi
+
+sync
+if [ -n "$PKNAME" ]; then
+  PARENT_DEV="/dev/${PKNAME}"
+  # Power off drive only if no other partitions on the same USB stick remain mounted
+  STILL_MOUNTED="$(lsblk -nrpo MOUNTPOINT "$PARENT_DEV" 2>/dev/null | grep -v '^$' || true)"
+  if [ -z "$STILL_MOUNTED" ]; then
+    udisksctl power-off -b "$PARENT_DEV" 2>/dev/null || true
+  fi
+fi
+
+zenity --info \
+  --title="已安全弹出" \
+  --width=380 \
+  --text="U 盘（${SELECTED}）已完成刷盘并安全卸载，现在可以放心拔出。" 2>/dev/null || true

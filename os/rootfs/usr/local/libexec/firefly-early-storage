@@ -1,0 +1,280 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Firefly Mail OS Early Boot Storage, Hibernation Guard, Swap & Clock Check
+# Runs as root BEFORE getty@tty1 / Xorg / firefly-desktop.
+
+mkdir -p /run/firefly
+chmod 0755 /run/firefly
+
+DATA_UUID=""
+SWAP_UUID=""
+NO_DISK_SWAP="0"
+COMPAT_GFX="0"
+
+for token in $(cat /proc/cmdline); do
+  case "$token" in
+    firefly.data_uuid=*) DATA_UUID="${token#*=}" ;;
+    firefly.swap_uuid=*) SWAP_UUID="${token#*=}" ;;
+    firefly.no_disk_swap=1) NO_DISK_SWAP="1" ;;
+    firefly.compat_gfx=1) COMPAT_GFX="1" ;;
+  esac
+done
+
+echo "$COMPAT_GFX" > /run/firefly/compat-gfx
+
+log() {
+  echo "[firefly-early-storage] $*" >&2
+}
+
+# 1. Always lock /run/live (in-memory tmpfs parent) to 0700 root:root so the
+#    unprivileged `firefly` user cannot browse Manjaro's root filesystem.
+#    CRITICAL: NEVER chmod /run/live/medium itself, because that inode IS
+#    Manjaro's `/` on /dev/sda1!
+if [ -d /run/live ]; then
+  chmod 0700 /run/live || true
+fi
+
+# 2. Enable zram compressed RAM swap FIRST (1 GiB, priority 100).
+#    Purely in-RAM: fast, zero SSD wear, zero plaintext disk residue.
+setup_zram() {
+  if ! modprobe zram num_devices=1 2>/dev/null; then
+    log "zram module unavailable; skipping zram setup"
+    return 0
+  fi
+  if [ ! -e /dev/zram0 ]; then
+    log "/dev/zram0 not present; skipping zram setup"
+    return 0
+  fi
+  # Reset if needed
+  echo 1 > /sys/block/zram0/reset 2>/dev/null || true
+  if grep -qw zstd /sys/block/zram0/comp_algorithm 2>/dev/null; then
+    echo zstd > /sys/block/zram0/comp_algorithm 2>/dev/null || true
+  elif grep -qw lz4 /sys/block/zram0/comp_algorithm 2>/dev/null; then
+    echo lz4 > /sys/block/zram0/comp_algorithm 2>/dev/null || true
+  fi
+  # 1 GiB zram device (compressed in RAM; ~300-400 MiB real RAM at full load)
+  echo 1073741824 > /sys/block/zram0/disksize
+  mkswap -L FIREFLY_ZRAM /dev/zram0 >/dev/null
+  swapon -p 100 /dev/zram0
+  log "Enabled zram0 (1 GiB, pri=100)"
+}
+setup_zram || log "zram setup failed (non-fatal)"
+
+# 3. CRITICAL HIBERNATION SAFETY GUARD:
+#    Check if ANY local partition (especially Manjaro's swap partition) holds a
+#    Linux hibernation image (swsuspend / S1SUSPEND / S2SUSPEND / ULSUSPEND).
+#    If Manjaro was hibernated instead of shut down cleanly, mounting /dev/sda1
+#    read-write or running swapon on /dev/sda2 would CORRUPT Manjaro's ext4!
+HIBERNATED_DEV=""
+
+check_suspend_magic() {
+  local dev="$1"
+  [ -b "$dev" ] || return 1
+  local fs_type magic
+  fs_type="$(blkid -o value -s TYPE "$dev" 2>/dev/null || true)"
+  if [ "$fs_type" = "swsuspend" ]; then
+    return 0
+  fi
+  # Direct check at x86_64 PAGE_SIZE - 10 (byte offset 4086)
+  magic="$(dd if="$dev" bs=1 skip=4086 count=9 2>/dev/null | tr -cd 'A-Z0-9' || true)"
+  case "$magic" in
+    S1SUSPEND|S2SUSPEND|ULSUSPEND)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+# 3a. Scan all partitions known to blkid as swsuspend
+while IFS= read -r dev; do
+  [ -n "$dev" ] || continue
+  HIBERNATED_DEV="$dev"
+  break
+done < <(blkid -t TYPE=swsuspend -o device 2>/dev/null || true)
+
+# 3b. Explicitly check configured swap UUID (even if --no-swap was requested)
+SWAP_DEV=""
+if [ -n "$SWAP_UUID" ] && [ "$SWAP_UUID" != "none" ]; then
+  SWAP_DEV="$(blkid -U "$SWAP_UUID" 2>/dev/null || true)"
+  if [ -z "$SWAP_DEV" ] && [ -e "/dev/disk/by-uuid/$SWAP_UUID" ]; then
+    SWAP_DEV="$(readlink -f "/dev/disk/by-uuid/$SWAP_UUID")"
+  fi
+  if [ -n "$SWAP_DEV" ] && [ -z "$HIBERNATED_DEV" ]; then
+    if check_suspend_magic "$SWAP_DEV"; then
+      HIBERNATED_DEV="$SWAP_DEV"
+    fi
+  fi
+fi
+
+# 3c. Also probe all swap-type / MBR type-0x82 partitions directly for raw suspend magic
+if [ -z "$HIBERNATED_DEV" ]; then
+  while IFS= read -r dev; do
+    [ -n "$dev" ] || continue
+    if check_suspend_magic "$dev"; then
+      HIBERNATED_DEV="$dev"
+      break
+    fi
+  done < <(lsblk -nrpo NAME,FSTYPE,PARTTYPE 2>/dev/null | awk '$2=="swap" || $2=="swsuspend" || $3=="0x82" {print $1}')
+fi
+
+if [ -n "$HIBERNATED_DEV" ]; then
+  log "HIBERNATION DETECTED on $HIBERNATED_DEV! Blocking rw host mount and disk swap."
+  cat > /run/firefly/hibernation-blocked <<EOF
+检测到原系统（Manjaro）在 $HIBERNATED_DEV 上留有休眠镜像（swsuspend）。
+为避免损坏 /dev/sda1 文件系统与原系统数据，Firefly Mail OS 已阻止读写挂载硬盘与启用硬盘 Swap。
+
+请重启电脑并进入 Manjaro 完成「正常关机」后，再重新进入 Firefly Mail OS。
+EOF
+  chmod 0644 /run/firefly/hibernation-blocked
+  exit 0
+fi
+
+# 4. Conditionally reuse original swap partition at low priority (pri=10).
+#    CRITICAL: NEVER run mkswap so Manjaro's resume=UUID=... stays intact!
+if [ "$NO_DISK_SWAP" != "1" ] && [ -n "$SWAP_DEV" ] && [ -b "$SWAP_DEV" ]; then
+  SWAP_TYPE="$(blkid -o value -s TYPE "$SWAP_DEV" 2>/dev/null || true)"
+  if [ "$SWAP_TYPE" = "swap" ]; then
+    if swapon -p 10 "$SWAP_DEV"; then
+      log "Enabled existing disk swap $SWAP_DEV (pri=10, UUID preserved)"
+    else
+      log "Failed to swapon $SWAP_DEV (non-fatal)"
+    fi
+  else
+    log "Skipping $SWAP_DEV because TYPE='$SWAP_TYPE' (expected 'swap')"
+  fi
+fi
+
+# 5. Locate host ext4 mount (/run/live/medium) and remount rw,noatime
+HOST_MNT=""
+for cand in /run/live/medium /lib/live/mount/medium; do
+  if mountpoint -q "$cand"; then
+    HOST_MNT="$cand"
+    break
+  fi
+done
+
+if [ -n "$DATA_UUID" ] && [ -n "$HOST_MNT" ]; then
+  MEDIUM_DEV="$(findmnt -no SOURCE "$HOST_MNT" 2>/dev/null || true)"
+  MEDIUM_UUID="$(blkid -o value -s UUID "$MEDIUM_DEV" 2>/dev/null || true)"
+  if [ -n "$MEDIUM_UUID" ] && [ "$MEDIUM_UUID" != "$DATA_UUID" ]; then
+    log "Live medium UUID ($MEDIUM_UUID) != firefly.data_uuid ($DATA_UUID); mounting data partition privately"
+    mkdir -p /run/firefly-private/host
+    chmod 0700 /run/firefly-private
+    DATA_DEV="$(blkid -U "$DATA_UUID" 2>/dev/null || true)"
+    if [ -n "$DATA_DEV" ] && mount -o rw,noatime "$DATA_DEV" /run/firefly-private/host; then
+      HOST_MNT="/run/firefly-private/host"
+    fi
+  else
+    mount -o remount,rw,noatime "$HOST_MNT"
+  fi
+elif [ -n "$HOST_MNT" ]; then
+  mount -o remount,rw,noatime "$HOST_MNT"
+elif [ -n "$DATA_UUID" ]; then
+  mkdir -p /run/firefly-private/host
+  chmod 0700 /run/firefly-private
+  DATA_DEV="$(blkid -U "$DATA_UUID" 2>/dev/null || true)"
+  if [ -n "$DATA_DEV" ] && mount -o rw,noatime "$DATA_DEV" /run/firefly-private/host; then
+    HOST_MNT="/run/firefly-private/host"
+  fi
+fi
+
+if [ -z "$HOST_MNT" ] || ! [ -w "$HOST_MNT" ]; then
+  log "ERROR: Unable to mount host partition read-write!"
+  cat > /run/firefly/storage-error <<EOF
+无法以读写模式挂载持久化数据分区（UUID=${DATA_UUID:-未指定}）。
+为防止邮件数据写入临时内存后关机丢失，已阻止启动客户端。
+EOF
+  chmod 0644 /run/firefly/storage-error
+  exit 0
+fi
+
+# 6. Prepare persistent directories inside /firefly and bind-mount for `firefly` user
+FIREFLY_UID="$(id -u firefly)"
+FIREFLY_GID="$(id -g firefly)"
+
+mkdir -p \
+  "$HOST_MNT/firefly/data" \
+  "$HOST_MNT/firefly/state" \
+  "$HOST_MNT/firefly/state/fcitx5" \
+  /home/firefly/.local/share/org.fireflymail.desktop \
+  /home/firefly/.local/share/fcitx5 \
+  /var/lib/firefly-state
+
+chown "$FIREFLY_UID:$FIREFLY_GID" \
+  "$HOST_MNT/firefly/data" \
+  "$HOST_MNT/firefly/state/fcitx5" \
+  /home/firefly/.local/share \
+  /home/firefly/.local/share/org.fireflymail.desktop \
+  /home/firefly/.local/share/fcitx5
+
+chmod 0700 "$HOST_MNT/firefly/data"
+chmod 0755 "$HOST_MNT/firefly/state"
+
+mount --bind "$HOST_MNT/firefly/data" /home/firefly/.local/share/org.fireflymail.desktop
+mount --bind "$HOST_MNT/firefly/state/fcitx5" /home/firefly/.local/share/fcitx5
+mount --bind "$HOST_MNT/firefly/state" /var/lib/firefly-state
+
+echo "$HOST_MNT" > /run/firefly/host-mount
+log "Bound persistent data & state from $HOST_MNT/firefly"
+
+# 7. Offline Clock Integrity Check (fake-hwclock + firefly.sqlite past timestamps)
+NOW_EPOCH="$(date -u +%s)"
+BUILD_EPOCH="0"
+SAVED_EPOCH="0"
+DB_EPOCH="0"
+
+if [ -r /etc/firefly-build-epoch ]; then
+  BUILD_EPOCH="$(tr -cd '0-9' < /etc/firefly-build-epoch || echo 0)"
+fi
+if [ -r /var/lib/firefly-state/clock.epoch ]; then
+  SAVED_EPOCH="$(tr -cd '0-9' < /var/lib/firefly-state/clock.epoch || echo 0)"
+fi
+
+DB_PATH="/home/firefly/.local/share/org.fireflymail.desktop/firefly.sqlite"
+if [ -r "$DB_PATH" ] && command -v sqlite3 >/dev/null 2>&1; then
+  # Query ONLY past-event timestamps (never expires_at/deadline which are in the future).
+  # Run as user `firefly` with -readonly so we NEVER create root-owned -wal/-shm files!
+  DB_EPOCH="$(runuser -u firefly -- sqlite3 -readonly "$DB_PATH" "
+    SELECT COALESCE(MAX(ts), 0) FROM (
+      SELECT MAX(at_time) AS ts FROM desktop_reports
+      UNION ALL SELECT MAX(received) FROM inbox_metadata
+      UNION ALL SELECT MAX(received) FROM public_arrivals
+      UNION ALL SELECT MAX(confirmed_at) FROM local_delivery
+      UNION ALL SELECT MAX(granted_at) FROM usb_delegations
+      UNION ALL SELECT MAX(at_time) FROM contact_verification_history
+      UNION ALL SELECT MAX(last_pushed_at) FROM core_dispatch_history
+      UNION ALL SELECT MAX(last_failed_at) FROM login_attempts
+    );
+  " 2>/dev/null | tr -cd '0-9' || echo 0)"
+fi
+
+BUILD_EPOCH="${BUILD_EPOCH:-0}"
+SAVED_EPOCH="${SAVED_EPOCH:-0}"
+DB_EPOCH="${DB_EPOCH:-0}"
+
+REF_EPOCH="$BUILD_EPOCH"
+REF_SOURCE="系统构建时间"
+if [ "$SAVED_EPOCH" -gt "$REF_EPOCH" ]; then
+  REF_EPOCH="$SAVED_EPOCH"
+  REF_SOURCE="上次关机记录时间"
+fi
+if [ "$DB_EPOCH" -gt "$REF_EPOCH" ]; then
+  REF_EPOCH="$DB_EPOCH"
+  REF_SOURCE="邮箱数据库最新记录时间"
+fi
+
+# Allow 60s drift tolerance; if system clock is behind reference time, step forward
+# immediately and flag mandatory interactive calibration before launching Firefly Mail.
+if [ "$REF_EPOCH" -gt 0 ] && [ $((NOW_EPOCH + 60)) -lt "$REF_EPOCH" ]; then
+  log "Clock anomaly detected! NOW=$NOW_EPOCH < REF=$REF_EPOCH ($REF_SOURCE)"
+  date -u -s "@$REF_EPOCH" >/dev/null 2>&1 || true
+  cat > /run/firefly/clock-needs-check <<EOF
+REASON=$REF_SOURCE
+BOOT_EPOCH=$NOW_EPOCH
+REF_EPOCH=$REF_EPOCH
+EOF
+  chmod 0644 /run/firefly/clock-needs-check
+else
+  log "System clock looks valid (NOW=$NOW_EPOCH, REF=$REF_EPOCH)"
+fi

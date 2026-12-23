@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Root whitelisted helper invoked via sudo by `firefly` user.
+# Strictly validates input format: "YYYY-MM-DD HH:MM:SS" (local time).
+
+if [ "$#" -ne 1 ]; then
+  echo "Usage: firefly-set-clock 'YYYY-MM-DD HH:MM:SS'" >&2
+  exit 2
+fi
+
+NEW_TIME="$1"
+if ! [[ "$NEW_TIME" =~ ^20[2-9][0-9]-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])\ ([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]$ ]]; then
+  echo "Invalid datetime format. Expected YYYY-MM-DD HH:MM:SS (year 2020-2099)." >&2
+  exit 2
+fi
+
+EPOCH="$(date -d "$NEW_TIME" +%s 2>/dev/null || true)"
+if [ -z "$EPOCH" ] || [ "$EPOCH" -lt 1735689600 ]; then
+  echo "Invalid or out-of-range calendar date." >&2
+  exit 2
+fi
+
+date -s "$NEW_TIME" >/dev/null
+hwclock --systohc 2>/dev/null || true
+
+if [ ! -e /run/firefly/hibernation-blocked ] && [ -d /var/lib/firefly-state ] && [ -w /var/lib/firefly-state ]; then
+  printf '%s\n' "$EPOCH" > /var/lib/firefly-state/.clock.epoch.tmp
+  mv -f /var/lib/firefly-state/.clock.epoch.tmp /var/lib/firefly-state/clock.epoch
+fi
+
+rm -f /run/firefly/clock-needs-check
+sync

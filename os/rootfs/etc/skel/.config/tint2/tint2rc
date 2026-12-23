@@ -1,0 +1,108 @@
+# Firefly Mail OS top status bar (designed for ThinkPad X61s 1024x768)
+
+# Backgrounds
+# Background 1: Panel background
+rounded = 0
+border_width = 0
+background_color = #1b222c 100
+border_color = #0f141b 100
+
+# Background 2: Default taskbar item
+rounded = 3
+border_width = 0
+background_color = #273140 100
+border_color = #3a475c 100
+
+# Background 3: Active taskbar item
+rounded = 3
+border_width = 1
+background_color = #36557a 100
+border_color = #5f8ec4 100
+
+# Background 4: Urgent / alert
+rounded = 3
+border_width = 0
+background_color = #b5453c 100
+border_color = #b5453c 100
+
+# Panel geometry & items
+panel_items = L T S B C
+panel_size = 100% 30
+panel_margin = 0 0
+panel_padding = 4 2 6
+panel_background_id = 1
+wm_menu = 1
+panel_dock = 0
+panel_position = top center horizontal
+panel_layer = top
+panel_monitor = all
+strut_policy = follow_size
+autohide = 0
+
+# Launcher (Firefly Mail, PCManFM, Eject USB, Clock, Power)
+launcher_padding = 4 2 6
+launcher_background_id = 0
+launcher_icon_size = 22
+launcher_icon_theme = Adwaita
+launcher_tooltip = 1
+launcher_item_app = /usr/local/share/applications/firefly-mail.desktop
+launcher_item_app = /usr/share/applications/pcmanfm.desktop
+launcher_item_app = /usr/local/share/applications/firefly-eject.desktop
+launcher_item_app = /usr/local/share/applications/firefly-clock.desktop
+launcher_item_app = /usr/local/share/applications/firefly-power.desktop
+
+# Taskbar
+taskbar_mode = single_desktop
+taskbar_padding = 4 2 4
+taskbar_background_id = 0
+taskbar_active_background_id = 0
+taskbar_distribute_size = 0
+task_icon = 1
+task_text = 1
+task_centered = 0
+task_maximum_size = 180 26
+task_padding = 6 2 4
+task_font = WenQuanYi Micro Hei 9
+task_font_color = #dce4ee 100
+task_active_font_color = #ffffff 100
+task_background_id = 2
+task_active_background_id = 3
+task_urgent_background_id = 4
+mouse_left = toggle_iconify
+mouse_middle = close
+mouse_right = none
+
+# System Tray (fcitx5 pinyin indicator)
+systray_padding = 4 2 6
+systray_background_id = 0
+systray_sort = ascending
+systray_icon_size = 20
+systray_icon_asb = 100 0 0
+
+# Battery (ThinkPad X61s battery indicator)
+battery_tooltip = 1
+battery_low_status = 15
+battery_low_cmd = zenity --warning --title="电量过低" --text="电池电量已低于 15%，请连接电源或保存数据后安全关机。"
+bat1_font = WenQuanYi Micro Hei 9
+bat2_font = WenQuanYi Micro Hei 8
+battery_font_color = #d8e2ee 100
+battery_padding = 6 2
+battery_background_id = 0
+
+# Clock (click to open offline clock calibration dialog)
+time1_format = %m-%d %H:%M
+time1_font = WenQuanYi Micro Hei Bold 9
+clock_font_color = #ffffff 100
+clock_padding = 8 2
+clock_background_id = 0
+clock_tooltip = 点击校对离线北京时间 (%Y-%m-%d %H:%M:%S)
+clock_lclick_command = /usr/local/bin/firefly-clock-dialog
+clock_rclick_command = /usr/local/bin/firefly-clock-dialog
+
+# Tooltip
+tooltip_show_timeout = 0.4
+tooltip_hide_timeout = 0.1
+tooltip_padding = 6 4
+tooltip_background_id = 2
+tooltip_font_color = #ffffff 100
+tooltip_font = WenQuanYi Micro Hei 9

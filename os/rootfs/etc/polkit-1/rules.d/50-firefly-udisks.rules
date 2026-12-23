@@ -1,0 +1,13 @@
+// Allow the local desktop user `firefly` to mount, unmount, and safely power-off
+// removable USB relay drives via udisks2 / PCManFM without a password prompt.
+polkit.addRule(function(action, subject) {
+    if (subject.user === "firefly" && subject.local && subject.active) {
+        if (action.id === "org.freedesktop.udisks2.filesystem-mount" ||
+            action.id === "org.freedesktop.udisks2.filesystem-mount-other-seat" ||
+            action.id === "org.freedesktop.udisks2.filesystem-unmount-others" ||
+            action.id === "org.freedesktop.udisks2.eject-media" ||
+            action.id === "org.freedesktop.udisks2.power-off-drive") {
+            return polkit.Result.YES;
+        }
+    }
+});

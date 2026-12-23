@@ -1,0 +1,12 @@
+[Unit]
+Description=Firefly Mail OS Air-Gap Network Isolation
+After=systemd-udevd.service
+Before=multi-user.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/libexec/firefly-airgap
+
+[Install]
+WantedBy=multi-user.target

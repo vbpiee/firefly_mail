@@ -1,0 +1,4 @@
+# Strictly least-privilege helpers for the unprivileged `firefly` desktop user.
+# General sudo is intentionally disabled so Manjaro host files remain isolated.
+Defaults:firefly !requiretty
+firefly ALL=(root) NOPASSWD: /usr/local/libexec/firefly-set-clock, /usr/local/libexec/firefly-power

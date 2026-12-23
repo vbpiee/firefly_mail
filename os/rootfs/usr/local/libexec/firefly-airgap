@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Firefly Mail OS Air-Gap Enforcement
+# Blocks RF devices and brings down all non-loopback network interfaces.
+
+if command -v rfkill >/dev/null 2>&1; then
+  rfkill block all 2>/dev/null || true
+fi
+
+if command -v ip >/dev/null 2>&1; then
+  for path in /sys/class/net/*; do
+    [ -e "$path" ] || continue
+    iface="$(basename "$path")"
+    [ "$iface" = "lo" ] && continue
+    ip addr flush dev "$iface" 2>/dev/null || true
+    ip link set dev "$iface" down 2>/dev/null || true
+  done
+fi

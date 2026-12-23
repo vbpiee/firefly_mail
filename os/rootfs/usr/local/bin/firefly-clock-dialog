@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Interactive offline system clock calibration dialog for Firefly Mail OS.
+
+MANDATORY="0"
+if [ "${1:-}" = "--mandatory" ]; then
+  MANDATORY="1"
+fi
+
+HEADER="请核对当前北京时间（格式：YYYY-MM-DD HH:MM:SS）。\nFirefly Mail 严格校验投递时间（14 天有效期 / 拦截 +24h 未来时间），请确保时间准确。"
+if [ "$MANDATORY" = "1" ] && [ -r /run/firefly/clock-needs-check ]; then
+  REASON="$(grep '^REASON=' /run/firefly/clock-needs-check | cut -d= -f2- || echo '历史记录')"
+  HEADER="⚠️ 检测到主板时钟异常回退（早于${REASON}）！\n系统已临时将时间推进至参考下限，请务必核对手机/手表并输入准确当前时间后再收发信件。\n\n格式：YYYY-MM-DD HH:MM:SS"
+fi
+
+while true; do
+  CURRENT="$(date '+%Y-%m-%d %H:%M:%S')"
+  INPUT="$(zenity --entry \
+    --title="校对离线系统时间" \
+    --width=480 \
+    --text="$HEADER" \
+    --entry-text="$CURRENT" \
+    --ok-label="保存并应用" \
+    --cancel-label="取消" 2>/dev/null || true)"
+
+  if [ -z "$INPUT" ]; then
+    if [ "$MANDATORY" = "1" ]; then
+      if zenity --question \
+        --title="未校对时间警告" \
+        --width=460 \
+        --ok-label="重新输入时间" \
+        --cancel-label="仍按当前时间继续" \
+        --text="当前系统时间为 ${CURRENT}。\n若时间不准，发出的邮件可能被判过期或被拒收。是否返回重新输入？"; then
+        continue
+      fi
+    fi
+    exit 0
+  fi
+
+  if ERR="$(sudo /usr/local/libexec/firefly-set-clock "$INPUT" 2>&1)"; then
+    zenity --info \
+      --title="时间已更新" \
+      --width=380 \
+      --text="系统时间已校对并保存为：\n$(date '+%Y-%m-%d %H:%M:%S %Z')" 2>/dev/null || true
+    exit 0
+  else
+    zenity --error \
+      --title="时间格式无效" \
+      --width=420 \
+      --text="无法应用输入的时间「${INPUT}」。\n请严格使用 YYYY-MM-DD HH:MM:SS 格式（例如 2026-12-23 21:00:00）。\n\n详情：${ERR}" 2>/dev/null || true
+  fi
+done

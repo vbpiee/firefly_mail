@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=校对时间
+Comment=手动校对离线系统北京时间
+Exec=/usr/local/bin/firefly-clock-dialog
+Icon=preferences-system-time
+Terminal=false
+Categories=System;Utility;

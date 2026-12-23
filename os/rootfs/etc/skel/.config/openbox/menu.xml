@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<openbox_menu xmlns="http://openbox.org/3.4/menu">
+  <menu id="root-menu" label="Firefly Mail OS">
+    <item label="萤火之光客户端">
+      <action name="Execute"><command>/usr/local/bin/firefly-launch</command></action>
+    </item>
+    <item label="萤火之光（兼容显示模式）">
+      <action name="Execute"><command>/usr/local/bin/firefly-launch --compat</command></action>
+    </item>
+    <separator/>
+    <item label="文件管理器（浏览 U 盘 / 备份）">
+      <action name="Execute"><command>pcmanfm</command></action>
+    </item>
+    <item label="终端（LXTerminal）">
+      <action name="Execute"><command>lxterminal</command></action>
+    </item>
+    <separator/>
+    <item label="安全弹出 U 盘">
+      <action name="Execute"><command>/usr/local/bin/firefly-eject-usb</command></action>
+    </item>
+    <item label="校对离线时间">
+      <action name="Execute"><command>/usr/local/bin/firefly-clock-dialog</command></action>
+    </item>
+    <separator/>
+    <item label="电源与控制（关机 / 重启）">
+      <action name="Execute"><command>/usr/local/bin/firefly-power-menu</command></action>
+    </item>
+  </menu>
+</openbox_menu>

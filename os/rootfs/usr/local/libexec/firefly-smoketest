@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+set -uo pipefail
+
+# Runs ONLY when kernel cmdline contains `firefly.smoketest=1` (CI QEMU tests).
+# Verifies core runtime invariants and powers off cleanly.
+
+pass() { echo "SMOKE_PASS:$1"; }
+fail() { echo "SMOKE_FAIL:$1 ($2)"; FAILED=1; }
+FAILED=0
+
+echo "=== FIREFLY OS QEMU SMOKE TEST START ==="
+
+# 1. Verify root is overlayfs backed by squashfs
+ROOT_FS="$(findmnt -no FSTYPE / 2>/dev/null || true)"
+if [ "$ROOT_FS" = "overlay" ]; then
+  pass "ROOT_SQUASHFS_OVERLAY"
+else
+  fail "ROOT_SQUASHFS_OVERLAY" "fstype=$ROOT_FS"
+fi
+
+# 2. Verify /run/live is 0700 (Manjaro root hidden from unprivileged user)
+LIVE_PERM="$(stat -c '%a' /run/live 2>/dev/null || echo none)"
+if [ "$LIVE_PERM" = "700" ]; then
+  pass "MEDIUM_LOCKED_0700"
+else
+  fail "MEDIUM_LOCKED_0700" "perm=$LIVE_PERM"
+fi
+
+# 3. Verify air-gap (no non-lo UP interfaces)
+UP_NICS="$(ip -o link show up 2>/dev/null | awk -F': ' '$2 != "lo" {print $2}' | tr '\n' ' ')"
+if [ -z "${UP_NICS// }" ]; then
+  pass "AIRGAP_NO_UP_NICS"
+else
+  fail "AIRGAP_NO_UP_NICS" "up=$UP_NICS"
+fi
+
+# 4. Verify zram swap is active at priority 100
+if awk '$1 ~ /zram0/ && $5 == 100 {found=1} END {exit !found}' /proc/swaps; then
+  pass "ZRAM_PRI_100"
+else
+  fail "ZRAM_PRI_100" "$(cat /proc/swaps)"
+fi
+
+# 5. Verify firefly-desktop ELF binary exists & has zero missing shared libraries
+if [ -x /usr/local/bin/firefly-desktop ]; then
+  MISSING_LIBS="$(ldd /usr/local/bin/firefly-desktop 2>&1 | grep 'not found' || true)"
+  if [ -z "$MISSING_LIBS" ]; then
+    pass "BINARY_LDD_OK"
+  else
+    fail "BINARY_LDD_OK" "$MISSING_LIBS"
+  fi
+else
+  fail "BINARY_LDD_OK" "missing /usr/local/bin/firefly-desktop"
+fi
+
+# 6. Verify required desktop & media runtime tools exist
+MISSING_TOOLS=""
+for cmd in zenity fcitx5 pcmanfm sqlite3 udisksctl openbox tint2 lxterminal gst-inspect-1.0; do
+  if ! command -v "$cmd" >/dev/null 2>&1; then
+    MISSING_TOOLS="$MISSING_TOOLS $cmd"
+  fi
+done
+if [ -z "$MISSING_TOOLS" ]; then
+  pass "TOOLS_PRESENT"
+else
+  fail "TOOLS_PRESENT" "missing:$MISSING_TOOLS"
+fi
+
+# 7. Verify least-privilege sudo (firefly user must NOT be able to run `sudo id`)
+if runuser -u firefly -- sudo -n id >/dev/null 2>&1; then
+  fail "LEAST_PRIVILEGE_SUDO" "firefly user unexpectedly had general sudo!"
+else
+  pass "LEAST_PRIVILEGE_SUDO"
+fi
+
+# 8. Branch: Hibernation-blocked boot vs Normal boot
+if [ -f /run/firefly/hibernation-blocked ]; then
+  echo "Detected hibernation-blocked mode; validating safety invariants..."
+  MEDIUM_OPTS="$(findmnt -no OPTIONS /run/live/medium 2>/dev/null || true)"
+  if echo ",$MEDIUM_OPTS," | grep -q ',ro,'; then
+    pass "HIBERNATION_MEDIUM_RO"
+  else
+    fail "HIBERNATION_MEDIUM_RO" "opts=$MEDIUM_OPTS"
+  fi
+  DISK_SWAPS="$(awk 'NR>1 && $1 !~ /zram/ {print $1}' /proc/swaps)"
+  if [ -z "$DISK_SWAPS" ]; then
+    pass "HIBERNATION_NO_DISK_SWAP"
+  else
+    fail "HIBERNATION_NO_DISK_SWAP" "active=$DISK_SWAPS"
+  fi
+  pass "HIBERNATION_BLOCKED"
+else
+  # Normal boot checks
+  # 8a. Verify disk swap active at priority 10
+  if awk 'NR>1 && $1 !~ /zram/ && $5 == 10 {found=1} END {exit !found}' /proc/swaps; then
+    pass "DISK_SWAP_PRI_10"
+  else
+    fail "DISK_SWAP_PRI_10" "$(cat /proc/swaps)"
+  fi
+
+  # 8b. Verify unprivileged user `firefly` can write to persistent data dir
+  DATA_DIR="/home/firefly/.local/share/org.fireflymail.desktop"
+  if runuser -u firefly -- sh -c "echo smoke_ok > '$DATA_DIR/.smoke_sentinel' && sync"; then
+    pass "DATA_PERSIST_WRITABLE"
+  else
+    fail "DATA_PERSIST_WRITABLE" "cannot write as firefly to $DATA_DIR"
+  fi
+
+  # 8c. Verify unprivileged user `firefly` CANNOT read Manjaro's root via /run/live/medium
+  if runuser -u firefly -- ls /run/live/medium >/dev/null 2>&1; then
+    fail "MANJARO_ISOLATED" "firefly user could list /run/live/medium!"
+  else
+    pass "MANJARO_ISOLATED"
+  fi
+
+  # 8d. Verify clock-save helper works
+  if /usr/local/libexec/firefly-clock-save && [ -s /var/lib/firefly-state/clock.epoch ]; then
+    pass "CLOCK_SAVE_OK"
+  else
+    fail "CLOCK_SAVE_OK" "clock.epoch missing or empty"
+  fi
+fi
+
+if [ "$FAILED" -eq 0 ]; then
+  echo "=== FIREFLY OS QEMU SMOKE TEST ALL PASSED ==="
+else
+  echo "=== FIREFLY OS QEMU SMOKE TEST FAILED ==="
+fi
+
+sync
+systemctl poweroff --no-block || poweroff -f

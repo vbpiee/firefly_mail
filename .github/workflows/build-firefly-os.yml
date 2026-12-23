@@ -1,0 +1,226 @@
+name: Build Firefly Mail OS (X61s HDD Dual-Boot)
+
+on:
+  workflow_dispatch:
+    inputs:
+      os_version:
+        description: 'OS 版本号（留空则自动读取 desktop/package.json）'
+        required: false
+        default: ''
+        type: string
+      publish_draft_release:
+        description: '同时创建 GitHub Draft Release（方便直接下载与长期留存）'
+        required: false
+        default: false
+        type: boolean
+      run_qemu_smoke_test:
+        description: '构建后自动运行 QEMU 虚拟盘双系统与休眠拦截冒烟测试（强烈推荐）'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build-desktop:
+    name: Compile firefly-desktop (Debian 12 Bookworm ABI)
+    runs-on: ubuntu-latest
+    container:
+      image: debian:bookworm
+    outputs:
+      os_version: ${{ steps.meta.outputs.os_version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Debian 12 native build dependencies
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential \
+            ca-certificates \
+            curl \
+            pkg-config \
+            libssl-dev \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            python3 \
+            xz-utils
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Install Rust stable toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          "$HOME/.cargo/bin/rustc" --version
+          "$HOME/.cargo/bin/cargo" --version
+
+      - name: Cache Cargo registry and build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            desktop/src-tauri/target/
+          key: firefly-desktop-bookworm-${{ hashFiles('Cargo.lock', 'desktop/src-tauri/Cargo.lock') }}
+          restore-keys: |
+            firefly-desktop-bookworm-
+
+      - name: Resolve version and tune default window size for X61s (1024x768)
+        id: meta
+        run: |
+          PKG_VER="$(python3 -c "import json; print(json.load(open('desktop/package.json'))['version'])")"
+          VER="${{ inputs.os_version }}"
+          if [ -z "$VER" ]; then
+            VER="$PKG_VER"
+          fi
+          echo "os_version=$VER" >> "$GITHUB_OUTPUT"
+          echo "Resolved OS version: $VER"
+
+          # Adjust default window size ONLY in this ephemeral CI workspace (repo config stays untouched)
+          python3 - <<'PY'
+          import json
+          path = "desktop/src-tauri/tauri.conf.json"
+          with open(path, "r", encoding="utf-8") as f:
+              cfg = json.load(f)
+          cfg["app"]["windows"][0]["width"] = 980
+          cfg["app"]["windows"][0]["height"] = 700
+          with open(path, "w", encoding="utf-8") as f:
+              json.dump(cfg, f, ensure_ascii=False, indent=2)
+              f.write("\n")
+          PY
+
+      - name: Build frontend and Tauri v2 Linux binary (no-bundle)
+        run: |
+          npm --prefix desktop ci
+          npm --prefix desktop run tauri -- build --no-bundle --ci -- --locked
+          strip desktop/src-tauri/target/release/firefly-desktop
+          ls -lh desktop/src-tauri/target/release/firefly-desktop
+          ldd desktop/src-tauri/target/release/firefly-desktop
+
+      - name: Upload compiled Debian 12 binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: firefly-desktop-bookworm-x86_64
+          path: desktop/src-tauri/target/release/firefly-desktop
+          retention-days: 1
+
+  build-and-verify-os:
+    name: Build Firefly Mail OS ROM & QEMU Smoke Test
+    needs: build-desktop
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download compiled firefly-desktop binary
+        uses: actions/download-artifact@v4
+        with:
+          name: firefly-desktop-bookworm-x86_64
+          path: build-bin
+
+      - name: Install OS builder and QEMU test tools
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            debootstrap \
+            debian-archive-keyring \
+            squashfs-tools \
+            qemu-system-x86 \
+            qemu-utils \
+            grub-pc-bin \
+            grub2-common \
+            parted \
+            dosfstools \
+            e2fsprogs \
+            util-linux
+
+      - name: Build Debian 12 Firefly Mail OS ROM & Manjaro Installer
+        run: |
+          chmod +x build-bin/firefly-desktop
+          sudo bash os/build-os.sh \
+            --binary build-bin/firefly-desktop \
+            --output-dir out \
+            --version "${{ needs.build-desktop.outputs.os_version }}"
+          sudo chown -R "$(id -u):$(id -g)" out
+
+      - name: Run QEMU Dual-Boot & Hibernation Guard Smoke Test
+        if: ${{ inputs.run_qemu_smoke_test }}
+        run: |
+          sudo bash os/qemu-smoke-test.sh \
+            --tarball out/firefly-os-installer.tar.gz \
+            --timeout 300
+
+      - name: Upload Firefly Mail OS Installer Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: firefly-os-x61s-installer-${{ needs.build-desktop.outputs.os_version }}
+          path: |
+            out/firefly-os-installer.tar.gz
+            out/SHA256SUMS
+          retention-days: 30
+
+      - name: Create Draft GitHub Release (Optional)
+        if: ${{ inputs.publish_draft_release }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="firefly-os-v${{ needs.build-desktop.outputs.os_version }}-r${{ github.run_number }}"
+          SHA="$(cat out/SHA256SUMS)"
+          SIZE="$(du -h out/firefly-os-installer.tar.gz | awk '{print $1}')"
+          NOTES="$(cat <<EOF
+          ## Firefly Mail OS · ThinkPad X61s 硬盘双系统安装包
+
+          - **版本**：\`${{ needs.build-desktop.outputs.os_version }}\`
+          - **压缩包体积**：\`${SIZE}\`
+          - **QEMU 双系统 + 休眠拦截冒烟测试**：\`${{ inputs.run_qemu_smoke_test }}\`
+          - **SHA256**：
+            \`\`\`text
+            ${SHA}
+            \`\`\`
+
+          ### 安装 / 无损升级步骤（在 X61s 的 Manjaro 终端中执行）
+          \`\`\`bash
+          sha256sum -c SHA256SUMS
+          tar -xzf firefly-os-installer.tar.gz
+          cd firefly-os-installer
+          sudo bash install.sh
+          \`\`\`
+
+          > 详细说明与排障请见仓库 [os/README.md](os/README.md)。
+          EOF
+          )"
+          gh release create "$TAG" \
+            out/firefly-os-installer.tar.gz \
+            out/SHA256SUMS \
+            --draft \
+            --title "Firefly Mail OS v${{ needs.build-desktop.outputs.os_version }} (X61s Dual-Boot)" \
+            --notes "$NOTES"
+
+      - name: Write Build Summary
+        run: |
+          {
+            echo "## Firefly Mail OS Build Summary"
+            echo ""
+            echo "- **Version**: \`${{ needs.build-desktop.outputs.os_version }}\`"
+            echo "- **QEMU Smoke Test**: \`${{ inputs.run_qemu_smoke_test }}\`"
+            echo "- **Draft Release**: \`${{ inputs.publish_draft_release }}\`"
+            echo ""
+            echo "### Artifacts"
+            echo '```text'
+            ls -lh out/
+            echo ""
+            cat out/SHA256SUMS
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

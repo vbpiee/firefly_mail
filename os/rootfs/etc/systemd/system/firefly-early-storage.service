@@ -1,0 +1,13 @@
+[Unit]
+Description=Firefly Mail OS Early Storage, Hibernation Guard, Swap and Clock Check
+DefaultDependencies=no
+After=local-fs.target systemd-udev-settle.service
+Before=display-manager.service getty@tty1.service systemd-user-sessions.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/libexec/firefly-early-storage
+
+[Install]
+WantedBy=multi-user.target

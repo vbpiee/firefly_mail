@@ -1,0 +1,14 @@
+[Unit]
+Description=Firefly Mail OS Shutdown Clock Persist and Clean Unmount
+DefaultDependencies=no
+After=firefly-early-storage.service
+Before=shutdown.target reboot.target halt.target poweroff.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true
+ExecStop=/usr/local/libexec/firefly-clock-save
+
+[Install]
+WantedBy=multi-user.target

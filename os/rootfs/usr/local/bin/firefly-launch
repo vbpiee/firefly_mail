@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Launch Firefly Mail desktop client with safety guards and GMA X3100 rendering flags.
+
+FORCE_COMPAT="0"
+if [ "${1:-}" = "--compat" ]; then
+  FORCE_COMPAT="1"
+fi
+
+# 1. Block launch if Manjaro hibernation was detected at boot
+if [ -f /run/firefly/hibernation-blocked ]; then
+  MSG="$(cat /run/firefly/hibernation-blocked)"
+  if zenity --question \
+    --title="安全拦截：检测到 Manjaro 休眠" \
+    --width=520 \
+    --ok-label="立即重启回 Manjaro" \
+    --cancel-label="暂不重启" \
+    --text="$MSG"; then
+    exec sudo /usr/local/libexec/firefly-power reboot
+  fi
+  exit 1
+fi
+
+# 2. Block launch if persistent storage failed to mount rw
+if [ -f /run/firefly/storage-error ]; then
+  MSG="$(cat /run/firefly/storage-error)"
+  zenity --error --title="持久化存储异常" --width=500 --text="$MSG" || true
+  exit 1
+fi
+
+# 3. Mandatory offline clock calibration if clock anomaly was detected at boot
+if [ -f /run/firefly/clock-needs-check ]; then
+  /usr/local/bin/firefly-clock-dialog --mandatory || true
+fi
+
+# 4. Avoid duplicate instances unless explicitly restarting in compat mode
+if pgrep -u "$USER" -x firefly-desktop >/dev/null 2>&1; then
+  if [ "$FORCE_COMPAT" = "1" ]; then
+    pkill -u "$USER" -x firefly-desktop || true
+    sleep 1
+  else
+    wmctrl -a "萤火之光" 2>/dev/null || true
+    exit 0
+  fi
+fi
+
+# 5. Configure WebKitGTK rendering tier for Intel GMA X3100 (GM965 / OpenGL 2.1)
+export WEBKIT_DISABLE_DMABUF_RENDERER=1
+
+COMPAT_MODE="0"
+if [ "$FORCE_COMPAT" = "1" ]; then
+  COMPAT_MODE="1"
+elif [ -r /run/firefly/compat-gfx ] && [ "$(cat /run/firefly/compat-gfx)" = "1" ]; then
+  COMPAT_MODE="1"
+fi
+
+if [ "$COMPAT_MODE" = "1" ]; then
+  export WEBKIT_DISABLE_COMPOSITING_MODE=1
+fi
+
+# Ensure Chinese locale and fcitx5 IME are inherited
+export LANG=zh_CN.UTF-8
+export LC_ALL=zh_CN.UTF-8
+export GTK_IM_MODULE=fcitx
+export QT_IM_MODULE=fcitx
+export XMODIFIERS=@im=fcitx
+
+exec /usr/local/bin/firefly-desktop

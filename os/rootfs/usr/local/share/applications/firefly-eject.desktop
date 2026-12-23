@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=安全弹出U盘
+Comment=刷盘并安全卸载已挂载的萤火 U 盘
+Exec=/usr/local/bin/firefly-eject-usb
+Icon=media-eject
+Terminal=false
+Categories=System;Utility;
