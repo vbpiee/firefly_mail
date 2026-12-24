@@ -244,8 +244,13 @@ BUILD_UTC="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
 TARGET_HARDWARE="ThinkPad X61s (x86_64 Legacy BIOS / GMA X3100)"
 EOF
 
-# Overlay system & desktop configs from os/rootfs/
-cp -a "$SCRIPT_DIR/rootfs/." "$ROOTFS/"
+# Overlay system & desktop configs from os/rootfs/ without corrupting root ownership
+# or existing Debian system directory permissions (e.g. /, /etc, /etc/sudoers.d, /etc/polkit-1).
+(
+  umask 0022
+  tar -C "$SCRIPT_DIR/rootfs" -cf - . \
+    | tar -C "$ROOTFS" --no-same-owner --no-same-permissions --no-overwrite-dir -xf -
+)
 
 # Rebuild fontconfig cache (includes WenQuanYi Micro Hei, Noto Color Emoji, Symbola)
 chroot "$ROOTFS" fc-cache -f
@@ -272,9 +277,10 @@ for item in "$RIME_ICE_DIR"/*; do
   base="$(basename "$item")"
   case "$base" in
     .git|.github|others|README*|LICENSE*|*.md) continue ;;
-    *) cp -a "$item" "$ROOTFS/usr/share/rime-data/" ;;
+    *) cp -r --no-preserve=ownership "$item" "$ROOTFS/usr/share/rime-data/" ;;
   esac
 done
+chown -R root:root "$ROOTFS/usr/share/rime-data" "$ROOTFS/usr/share/firefly"
 
 chroot "$ROOTFS" rime_deployer --build \
   /usr/share/firefly/rime-seed \
@@ -335,9 +341,16 @@ chmod 0755 \
   "$ROOTFS/etc/skel/.xinitrc" \
   "$ROOTFS/etc/skel/.config/openbox/autostart"
 
-chown root:root "$ROOTFS/etc/sudoers.d/firefly-helpers"
+chown root:root \
+  "$ROOTFS" \
+  "$ROOTFS/etc" \
+  "$ROOTFS/etc/sudoers.d" \
+  "$ROOTFS/etc/sudoers.d/firefly-helpers" \
+  "$ROOTFS/usr/local/libexec/firefly-power" \
+  "$ROOTFS/usr/local/libexec/firefly-set-clock"
+chmod 0750 "$ROOTFS/etc/sudoers.d"
 chmod 0440 "$ROOTFS/etc/sudoers.d/firefly-helpers"
-chroot "$ROOTFS" visudo -cf /etc/sudoers.d/firefly-helpers
+chroot "$ROOTFS" visudo -c
 
 # Verify firefly-desktop has zero missing shared library dependencies inside Debian 12 rootfs!
 echo "=== [4b] Verifying dynamic library linkage of firefly-desktop inside rootfs ==="

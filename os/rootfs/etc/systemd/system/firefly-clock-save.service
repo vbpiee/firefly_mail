@@ -2,6 +2,7 @@
 Description=Firefly Mail OS Shutdown Clock Persist and Clean Unmount
 DefaultDependencies=no
 After=firefly-early-storage.service
+Conflicts=shutdown.target
 Before=shutdown.target reboot.target halt.target poweroff.target
 
 [Service]

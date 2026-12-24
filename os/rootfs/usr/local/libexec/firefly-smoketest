@@ -81,11 +81,32 @@ else
   fail "PIPEWIRE_WIREPLUMBER_READY" "missing dbus.socket or wireplumber.service"
 fi
 
-# 7. Verify least-privilege sudo (firefly user must NOT be able to run `sudo id`)
-if runuser -u firefly -- sudo -n id >/dev/null 2>&1; then
-  fail "LEAST_PRIVILEGE_SUDO" "firefly user unexpectedly had general sudo!"
+# 7. Verify least-privilege sudo AND that whitelisted power helper actually works as root
+BAD_OWNERS=""
+for p in / /etc /etc/sudoers.d /etc/sudoers.d/firefly-helpers /usr/local/libexec/firefly-power /usr/local/libexec/firefly-set-clock; do
+  uid="$(stat -c '%u' "$p" 2>/dev/null || echo missing)"
+  if [ "$uid" != "0" ]; then
+    BAD_OWNERS="$BAD_OWNERS ${p}(uid=${uid})"
+  fi
+done
+if [ -z "$BAD_OWNERS" ]; then
+  pass "SYSTEM_ROOT_OWNERSHIP"
+else
+  fail "SYSTEM_ROOT_OWNERSHIP" "non-root paths:$BAD_OWNERS"
+fi
+
+if runuser -u firefly -- sudo -n id >/dev/null 2>&1 || \
+   runuser -u firefly -- sudo -n /usr/local/libexec/firefly-power bogus >/dev/null 2>&1; then
+  fail "LEAST_PRIVILEGE_SUDO" "firefly user unexpectedly ran disallowed sudo command!"
 else
   pass "LEAST_PRIVILEGE_SUDO"
+fi
+
+POWER_CHECK_OUT="$(runuser -u firefly -- sudo -n /usr/local/libexec/firefly-power check 2>&1 || true)"
+if [ "$POWER_CHECK_OUT" = "OK" ]; then
+  pass "SUDO_POWER_HELPER_OK"
+else
+  fail "SUDO_POWER_HELPER_OK" "output='$POWER_CHECK_OUT'"
 fi
 
 # 8. Branch: Hibernation-blocked boot vs Normal boot

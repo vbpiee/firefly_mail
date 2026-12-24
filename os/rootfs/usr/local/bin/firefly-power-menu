@@ -5,21 +5,26 @@ set -euo pipefail
 
 CHOICE="$(zenity --list --radiolist \
   --title="电源与客户端控制" \
-  --width=460 --height=290 \
+  --width=480 --height=290 \
   --text="请选择要执行的操作：" \
   --column="选择" --column="操作项" --column="说明" \
+  --print-column=2 \
   TRUE  "poweroff" "安全关机（保存系统时间并同步数据后关机）" \
   FALSE "reboot"   "重启电脑（可在开机菜单切换回 Manjaro）" \
   FALSE "relaunch" "打开 / 聚焦 萤火之光客户端" \
   FALSE "compat"   "以「兼容显示模式」重启客户端（遇到花屏时使用）" \
-  --print-column=2 2>/dev/null || true)"
+  2>/dev/null || true)"
+CHOICE="${CHOICE//$'\r'/}"
 
 case "$CHOICE" in
-  poweroff)
-    exec sudo /usr/local/libexec/firefly-power poweroff
-    ;;
-  reboot)
-    exec sudo /usr/local/libexec/firefly-power reboot
+  poweroff|reboot)
+    if ! ERR="$(sudo -n /usr/local/libexec/firefly-power "$CHOICE" 2>&1)"; then
+      zenity --error \
+        --title="电源操作失败" \
+        --width=460 \
+        --text="无法执行电源操作（${CHOICE}）。\n\n详情：${ERR}" 2>/dev/null || true
+      exit 1
+    fi
     ;;
   relaunch)
     /usr/local/bin/firefly-launch &

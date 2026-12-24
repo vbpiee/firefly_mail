@@ -17,7 +17,11 @@ if [ -f /run/firefly/hibernation-blocked ]; then
     --ok-label="立即重启回 Manjaro" \
     --cancel-label="暂不重启" \
     --text="$MSG"; then
-    exec sudo /usr/local/libexec/firefly-power reboot
+    if ! ERR="$(sudo -n /usr/local/libexec/firefly-power reboot 2>&1)"; then
+      zenity --error --title="重启失败" --width=460 --text="无法自动重启。\n\n详情：${ERR}" 2>/dev/null || true
+      exit 1
+    fi
+    exit 0
   fi
   exit 1
 fi

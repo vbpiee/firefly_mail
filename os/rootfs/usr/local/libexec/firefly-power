@@ -2,19 +2,40 @@
 set -euo pipefail
 
 # Root whitelisted helper invoked via sudo by `firefly` user.
-# Accepts ONLY exact `poweroff` or `reboot`.
+# Accepts ONLY exact `poweroff`, `reboot`, or `check` (no-op self-test).
 
 if [ "$#" -ne 1 ]; then
-  echo "Usage: firefly-power <poweroff|reboot>" >&2
+  echo "Usage: firefly-power <poweroff|reboot|check>" >&2
   exit 2
 fi
 
 ACTION="$1"
 case "$ACTION" in
+  check)
+    if [ "$(id -u)" -ne 0 ]; then
+      echo "Not running as root" >&2
+      exit 1
+    fi
+    echo "OK"
+    exit 0
+    ;;
   poweroff|reboot)
+    # Ask Firefly Mail desktop client to exit cleanly so SQLite flushes WAL before sync
+    if pgrep -x firefly-desktop >/dev/null 2>&1; then
+      pkill -TERM -x firefly-desktop 2>/dev/null || true
+      for _ in 1 2 3 4 5 6 7 8 9 10; do
+        pgrep -x firefly-desktop >/dev/null 2>&1 || break
+        sleep 0.2
+      done
+    fi
+
     /usr/local/libexec/firefly-clock-save || true
     sync
-    exec systemctl "$ACTION"
+
+    # Ignore logind inhibitors and queue target asynchronously so X11/session teardown cannot block
+    if ! systemctl "$ACTION" -i --no-block; then
+      systemctl "$ACTION" -f --no-block
+    fi
     ;;
   *)
     echo "Unsupported action: $ACTION" >&2

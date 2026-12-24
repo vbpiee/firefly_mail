@@ -38,7 +38,7 @@ while true; do
     exit 0
   fi
 
-  if ERR="$(sudo /usr/local/libexec/firefly-set-clock "$INPUT" 2>&1)"; then
+  if ERR="$(sudo -n /usr/local/libexec/firefly-set-clock "$INPUT" 2>&1)"; then
     zenity --info \
       --title="时间已更新" \
       --width=380 \
