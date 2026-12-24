@@ -9,7 +9,7 @@
 - **原生适配 ThinkPad X61s（Core 2 Duo / 1.9 GiB 内存 / 1024×768 / GMA X3100）**：
   - `zram`（1 GiB，优先级 100）为主 + 原硬盘 Swap 分区（优先级 10）低优先级兜底，不修改原 Swap UUID。
   - 默认启用 `WEBKIT_DISABLE_DMABUF_RENDERER=1`（第 1 档，零性能损耗）；GRUB 第二菜单项与桌面电源菜单同时提供「兼容显示模式」（叠加 `WEBKIT_DISABLE_COMPOSITING_MODE=1` 防老核显花屏）。
-  - 轻量实用桌面（Openbox + 顶栏 `tint2` + `PCManFM` 文件管理器 + `fcitx5-pinyin` 中文输入法 + 完整图片/音频/MP4/WebM 软解预览）。
+  - 轻量实用桌面（Openbox + 顶栏 `tint2` + `PCManFM` 文件管理器 + **`fcitx5-rime` 雾凇拼音现代离线词库** + 完整 Emoji/符号字体 + PipeWire/WirePlumber 音频/麦克风与 MP4/WebM 软解预览）。
 - **四重数据与系统安全防线**：
   1. **Manjaro 休眠拦截闸门**：开机早期自动检查 Swap 分区是否含 `swsuspend` / `S1SUSPEND` 休眠标记；若原系统未正常关机而是休眠，则强制拒绝读写挂载与启用硬盘 Swap，保护原 `ext4` 分区不损坏。
   2. **原系统隔离**：将 `/run/live` 内存挂载父目录锁定为 `0700 root:root`（绝不修改 Manjaro `/` inode 权限），`udev` 隐藏内部 SATA 盘，且 `firefly` 桌面用户无通用 `sudo` 权限。
@@ -55,7 +55,7 @@ sudo bash install.sh
 
 1. **开机切换**：开机后 GRUB 菜单显示 10 秒，**默认仍进入 Manjaro**；按方向键选 `Firefly Mail OS (萤火之光独立系统)` 即可进入。
 2. **严禁休眠切换**：从 Manjaro 切到 Firefly Mail OS 前请使用「**关机/重启**」，不要用「休眠到磁盘」。如不慎休眠，Firefly 启动时会弹出安全拦截提示并引导重启回 Manjaro。
-3. **中文输入法**：使用 **`Ctrl + Space`** 切换中英文拼音输入。
+3. **中文输入法**：已预编译集成 **`fcitx5-rime` + 雾凇拼音（`rime-ice`）**现代离线词库（`Ctrl + Space` 开关、`Shift` 切中英、`-`/`=` 翻页），用户词频记忆自动持久化到 `/firefly/state/fcitx5/rime/`。
 4. **中转 U 盘**：插入 exFAT/FAT32 萤火 U 盘会自动挂载至 `/media/firefly/<卷标>`，同步完成后请务必点击顶栏「**安全弹出 U 盘**」图标再拔出。
 5. **时间校对**：点击顶栏右上角时间即可随时校对离线北京时间。
 6. **显示兼容切换**：如果标准模式在 GMA X3100 上出现花屏，可点顶栏电源图标选择「以兼容显示模式重启客户端」，或在 GRUB 菜单直接选择第二项启动。

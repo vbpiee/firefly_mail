@@ -146,11 +146,16 @@ jobs:
             e2fsprogs \
             util-linux
 
+      - name: Fetch rime-ice (雾凇拼音) modern offline dictionary
+        run: |
+          git clone --depth 1 https://github.com/iDvel/rime-ice.git rime-ice-src
+
       - name: Build Debian 12 Firefly Mail OS ROM & Manjaro Installer
         run: |
           chmod +x build-bin/firefly-desktop
           sudo bash os/build-os.sh \
             --binary build-bin/firefly-desktop \
+            --rime-ice-dir rime-ice-src \
             --output-dir out \
             --version "${{ needs.build-desktop.outputs.os_version }}"
           sudo chown -R "$(id -u):$(id -g)" out

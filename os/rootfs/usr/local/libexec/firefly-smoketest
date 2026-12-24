@@ -53,9 +53,9 @@ else
   fail "BINARY_LDD_OK" "missing /usr/local/bin/firefly-desktop"
 fi
 
-# 6. Verify required desktop & media runtime tools exist
+# 6. Verify required desktop, audio, IME & media runtime tools exist
 MISSING_TOOLS=""
-for cmd in zenity fcitx5 pcmanfm sqlite3 udisksctl openbox tint2 lxterminal gst-inspect-1.0; do
+for cmd in zenity fcitx5 pcmanfm sqlite3 udisksctl openbox tint2 lxterminal gst-inspect-1.0 wireplumber wpctl fc-list; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
     MISSING_TOOLS="$MISSING_TOOLS $cmd"
   fi
@@ -64,6 +64,21 @@ if [ -z "$MISSING_TOOLS" ]; then
   pass "TOOLS_PRESENT"
 else
   fail "TOOLS_PRESENT" "missing:$MISSING_TOOLS"
+fi
+
+# 6b. Verify Emoji & Symbol fonts are registered in fontconfig
+FC_OUT="$(fc-list : family 2>/dev/null || true)"
+if echo "$FC_OUT" | grep -qi 'Noto Color Emoji' && echo "$FC_OUT" | grep -qi 'Symbola'; then
+  pass "FONTS_EMOJI_SYMBOL_OK"
+else
+  fail "FONTS_EMOJI_SYMBOL_OK" "missing Noto Color Emoji or Symbola in fc-list"
+fi
+
+# 6c. Verify dbus-user-session & wireplumber user unit are present
+if [ -f /usr/lib/systemd/user/dbus.socket ] && [ -f /usr/lib/systemd/user/wireplumber.service ]; then
+  pass "PIPEWIRE_WIREPLUMBER_READY"
+else
+  fail "PIPEWIRE_WIREPLUMBER_READY" "missing dbus.socket or wireplumber.service"
 fi
 
 # 7. Verify least-privilege sudo (firefly user must NOT be able to run `sudo id`)
@@ -118,6 +133,15 @@ else
     pass "CLOCK_SAVE_OK"
   else
     fail "CLOCK_SAVE_OK" "clock.epoch missing or empty"
+  fi
+
+  # 8e. Verify precompiled rime-ice dictionaries were seeded into persisted fcitx5/rime dir
+  if [ -s /home/firefly/.local/share/fcitx5/rime/build/rime_ice.table.bin ] && \
+     [ -s /home/firefly/.local/share/fcitx5/rime/build/rime_ice.prism.bin ] && \
+     [ -f /home/firefly/.local/share/fcitx5/rime/default.custom.yaml ]; then
+    pass "RIME_ICE_PREBUILT"
+  else
+    fail "RIME_ICE_PREBUILT" "missing precompiled rime_ice binaries in persisted rime dir"
   fi
 fi
 

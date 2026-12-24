@@ -1094,6 +1094,7 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tempfile",
+ "webkit2gtk",
  "windows",
  "x25519-dalek",
  "zeroize",

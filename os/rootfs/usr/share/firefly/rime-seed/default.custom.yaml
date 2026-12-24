@@ -1,0 +1,12 @@
+patch:
+  schema_list:
+    - schema: rime_ice
+  menu/page_size: 7
+  ascii_composer:
+    good_old_caps_lock: true
+    switch_key:
+      Shift_L: commit_code
+      Shift_R: commit_code
+      Caps_Lock: clear
+      Control_L: noop
+      Control_R: noop

@@ -19,9 +19,10 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 BINARY_PATH=""
 OUTPUT_DIR="$REPO_ROOT/out"
-OS_VERSION="0.1.2-rc.1.5"
+OS_VERSION="1.0.1"
 DEBIAN_MIRROR="http://deb.debian.org/debian"
 DEBIAN_SECURITY_MIRROR="http://security.debian.org/debian-security"
+RIME_ICE_DIR=""
 WORK_DIR=""
 
 while [ "$#" -gt 0 ]; do
@@ -30,6 +31,7 @@ while [ "$#" -gt 0 ]; do
     --output-dir) OUTPUT_DIR="$2"; shift 2 ;;
     --version) OS_VERSION="$2"; shift 2 ;;
     --mirror) DEBIAN_MIRROR="$2"; shift 2 ;;
+    --rime-ice-dir) RIME_ICE_DIR="$2"; shift 2 ;;
     --work-dir) WORK_DIR="$2"; shift 2 ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -134,7 +136,9 @@ chroot "$ROOTFS" /usr/bin/env \
     libpam-systemd \
     udev \
     dbus \
+    dbus-user-session \
     dbus-x11 \
+    rtkit \
     polkitd \
     sudo \
     locales \
@@ -189,15 +193,23 @@ chroot "$ROOTFS" /usr/bin/env \
     pipewire \
     pipewire-pulse \
     pipewire-alsa \
+    libspa-0.2-modules \
     wireplumber \
     alsa-utils \
+    fontconfig \
     fonts-wqy-microhei \
     fonts-dejavu-core \
+    fonts-noto-color-emoji \
+    fonts-symbola \
     fcitx5 \
-    fcitx5-pinyin \
+    fcitx5-rime \
+    librime-bin \
+    librime-plugin-lua \
+    librime-plugin-octagram \
     fcitx5-frontend-gtk3 \
     fcitx5-frontend-gtk2 \
-    fcitx5-modules
+    fcitx5-modules \
+    fcitx5-material-color
 
 echo "=== [4/7] Configuring locale, timezone, user, overlay files & Firefly binary ==="
 # Locale & timezone (China Standard Time)
@@ -234,6 +246,64 @@ EOF
 
 # Overlay system & desktop configs from os/rootfs/
 cp -a "$SCRIPT_DIR/rootfs/." "$ROOTFS/"
+
+# Rebuild fontconfig cache (includes WenQuanYi Micro Hei, Noto Color Emoji, Symbola)
+chroot "$ROOTFS" fc-cache -f
+
+# Install & precompile rime-ice (雾凇拼音) modern offline dictionary inside chroot
+echo "=== [4a] Installing and precompiling rime-ice (雾凇拼音) for fcitx5-rime ==="
+if [ -z "$RIME_ICE_DIR" ]; then
+  if command -v git >/dev/null 2>&1; then
+    RIME_ICE_DIR="$WORK_DIR/rime-ice"
+    git clone --depth 1 https://github.com/iDvel/rime-ice.git "$RIME_ICE_DIR"
+  else
+    echo "ERROR: --rime-ice-dir not specified and git is unavailable to clone rime-ice." >&2
+    exit 1
+  fi
+fi
+if [ ! -f "$RIME_ICE_DIR/rime_ice.schema.yaml" ]; then
+  echo "ERROR: Invalid rime-ice directory (missing rime_ice.schema.yaml): $RIME_ICE_DIR" >&2
+  exit 1
+fi
+
+mkdir -p "$ROOTFS/usr/share/rime-data" "$ROOTFS/usr/share/firefly/rime-seed/build"
+for item in "$RIME_ICE_DIR"/*; do
+  [ -e "$item" ] || continue
+  base="$(basename "$item")"
+  case "$base" in
+    .git|.github|others|README*|LICENSE*|*.md) continue ;;
+    *) cp -a "$item" "$ROOTFS/usr/share/rime-data/" ;;
+  esac
+done
+
+chroot "$ROOTFS" rime_deployer --build \
+  /usr/share/firefly/rime-seed \
+  /usr/share/rime-data \
+  /usr/share/firefly/rime-seed/build
+
+if [ ! -s "$ROOTFS/usr/share/firefly/rime-seed/build/rime_ice.table.bin" ] || \
+   [ ! -s "$ROOTFS/usr/share/firefly/rime-seed/build/rime_ice.prism.bin" ]; then
+  echo "ERROR: rime-ice precompilation failed (missing table.bin or prism.bin)!" >&2
+  ls -la "$ROOTFS/usr/share/firefly/rime-seed/build" >&2
+  exit 1
+fi
+
+# Auto-select an installed fcitx5-material-color theme for classicui.conf
+PICKED_THEME=""
+for cand in Material-Color-Blue Material-Color-DeepPurple Material-Color-Black Material-Color-Indigo; do
+  if [ -d "$ROOTFS/usr/share/fcitx5/themes/$cand" ]; then
+    PICKED_THEME="$cand"
+    break
+  fi
+done
+if [ -z "$PICKED_THEME" ]; then
+  FIRST_MAT="$(find "$ROOTFS/usr/share/fcitx5/themes" -maxdepth 1 -mindepth 1 -type d -name 'Material-Color*' 2>/dev/null | sort | head -n1 || true)"
+  [ -n "$FIRST_MAT" ] && PICKED_THEME="$(basename "$FIRST_MAT")"
+fi
+if [ -n "$PICKED_THEME" ]; then
+  sed -i "s|^Theme=.*|Theme=${PICKED_THEME}|" "$ROOTFS/etc/skel/.config/fcitx5/conf/classicui.conf"
+  echo "Selected fcitx5 theme: $PICKED_THEME"
+fi
 
 # Install compiled Firefly Mail desktop binary & icons
 install -m 0755 "$BINARY_PATH" "$ROOTFS/usr/local/bin/firefly-desktop"
@@ -304,6 +374,8 @@ chroot "$ROOTFS" /bin/bash -euo pipefail -c '
   systemctl enable firefly-airgap.service
   systemctl enable firefly-clock-save.service
   systemctl enable firefly-smoketest.service
+  # Enable PipeWire + WirePlumber user services globally for desktop audio & mic
+  systemctl --global enable pipewire.socket pipewire-pulse.socket wireplumber.service 2>/dev/null || true
   for svc in systemd-networkd.service systemd-networkd.socket systemd-resolved.service networking.service; do
     systemctl mask "$svc" 2>/dev/null || true
   done

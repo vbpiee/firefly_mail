@@ -549,6 +549,29 @@ fn main() {
                 data_dir: path,
                 login_cooldowns: Mutex::new(HashMap::new()),
             });
+            #[cfg(target_os = "linux")]
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.with_webview(|wv| {
+                    use webkit2gtk::glib::object::Cast;
+                    use webkit2gtk::{
+                        PermissionRequestExt, SettingsExt, UserMediaPermissionRequest, WebViewExt,
+                    };
+                    let inner = wv.inner();
+                    if let Some(settings) = inner.settings() {
+                        settings.set_enable_media(true);
+                        settings.set_enable_media_stream(true);
+                        settings.set_enable_mediasource(true);
+                    }
+                    inner.connect_permission_request(|_wv, request| {
+                        if request.downcast_ref::<UserMediaPermissionRequest>().is_some() {
+                            request.allow();
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                });
+            }
             Ok(())
         })
         ;

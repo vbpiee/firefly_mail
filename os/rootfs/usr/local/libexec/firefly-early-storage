@@ -215,6 +215,24 @@ mount --bind "$HOST_MNT/firefly/data" /home/firefly/.local/share/org.fireflymail
 mount --bind "$HOST_MNT/firefly/state/fcitx5" /home/firefly/.local/share/fcitx5
 mount --bind "$HOST_MNT/firefly/state" /var/lib/firefly-state
 
+# Seed precompiled Rime (rime-ice) dictionaries into persisted ~/.local/share/fcitx5/rime
+# without touching the user's learned word-frequency database (*.userdb) or custom YAML.
+if [ -d /usr/share/firefly/rime-seed/build ]; then
+  RIME_USER_DIR="/home/firefly/.local/share/fcitx5/rime"
+  SEED_EPOCH="$(tr -cd '0-9' < /etc/firefly-build-epoch 2>/dev/null || echo 0)"
+  CUR_SEED_EPOCH="$(tr -cd '0-9' < "$RIME_USER_DIR/.rime-seeded-epoch" 2>/dev/null || echo 0)"
+  mkdir -p "$RIME_USER_DIR/build"
+  if [ ! -f "$RIME_USER_DIR/default.custom.yaml" ] && [ -f /usr/share/firefly/rime-seed/default.custom.yaml ]; then
+    cp -f /usr/share/firefly/rime-seed/default.custom.yaml "$RIME_USER_DIR/default.custom.yaml"
+  fi
+  if [ "$CUR_SEED_EPOCH" != "$SEED_EPOCH" ] || [ ! -s "$RIME_USER_DIR/build/rime_ice.table.bin" ]; then
+    cp -a /usr/share/firefly/rime-seed/build/. "$RIME_USER_DIR/build/"
+    printf '%s\n' "$SEED_EPOCH" > "$RIME_USER_DIR/.rime-seeded-epoch"
+    log "Seeded precompiled rime-ice dictionaries into $RIME_USER_DIR/build (epoch=$SEED_EPOCH)"
+  fi
+  chown -R "$FIREFLY_UID:$FIREFLY_GID" "$RIME_USER_DIR"
+fi
+
 echo "$HOST_MNT" > /run/firefly/host-mount
 log "Bound persistent data & state from $HOST_MNT/firefly"
 
