@@ -202,12 +202,15 @@ export default function VideoRecorderModal({
   const chunksRef = useRef<Blob[]>([]);
   const timerRef = useRef<number | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
+  const audioSourceNodeRef = useRef<MediaStreamAudioSourceNode | null>(null);
+  const audioRecordDestRef = useRef<MediaStreamAudioDestinationNode | null>(null);
   const micTimerRef = useRef<number | null>(null);
   const lastHeardAtRef = useRef<number>(0);
   const initSeqRef = useRef<number>(0);
   const selectedCamIdRef = useRef<string>('');
   const selectedMicIdRef = useRef<string>('');
   const cameraEnabledRef = useRef<boolean>(true);
+  const autoAudioFallbackRef = useRef<boolean>(false);
 
   const preset = PRESETS.find(p => p.id === presetId) || PRESETS[1];
   const safeMaxBytes = Math.max(0, maxRawBytes - 300 * 1024);
@@ -215,10 +218,33 @@ export default function VideoRecorderModal({
   const totalBps = cameraEnabled ? preset.videoBps + preset.audioBps : audioOnlyBps;
   const estMaxSecs = safeMaxBytes > 0 ? Math.floor((safeMaxBytes * 8) / totalBps) : 0;
 
+  function stopAudioRecordRelay() {
+    if (audioRecordDestRef.current) {
+      try {
+        audioSourceNodeRef.current?.disconnect(audioRecordDestRef.current);
+      } catch {
+        // Ignore if already disconnected.
+      }
+      for (const track of audioRecordDestRef.current.stream.getTracks()) {
+        track.stop();
+      }
+      audioRecordDestRef.current = null;
+    }
+  }
+
   function stopMicMonitor() {
     if (micTimerRef.current !== null) {
       window.clearInterval(micTimerRef.current);
       micTimerRef.current = null;
+    }
+    stopAudioRecordRelay();
+    if (audioSourceNodeRef.current) {
+      try {
+        audioSourceNodeRef.current.disconnect();
+      } catch {
+        // Ignore if already disconnected.
+      }
+      audioSourceNodeRef.current = null;
     }
     if (audioCtxRef.current) {
       audioCtxRef.current.close().catch(() => {});
@@ -302,6 +328,7 @@ export default function VideoRecorderModal({
       const ctx = new AudioCtx();
       audioCtxRef.current = ctx;
       const source = ctx.createMediaStreamSource(stream);
+      audioSourceNodeRef.current = source;
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 256;
       source.connect(analyser);
@@ -351,7 +378,12 @@ export default function VideoRecorderModal({
       return;
     }
 
-    const audioWithId: boolean | MediaTrackConstraints = micId ? { deviceId: { exact: micId } } : true;
+    // Explicitly request an ideal sampleRate so WebKitGTK's GStreamerAudioCaptureSource
+    // initializes m_sampleRate instead of leaving it at 0 (which breaks MediaRecorder caps).
+    const baseAudio: MediaTrackConstraints = { sampleRate: { ideal: 48000 } };
+    const audioWithId: MediaTrackConstraints = micId
+      ? { ...baseAudio, deviceId: { exact: micId } }
+      : baseAudio;
 
     let stream: MediaStream | null = null;
     if (!camOn) {
@@ -359,14 +391,19 @@ export default function VideoRecorderModal({
         stream = await navigator.mediaDevices.getUserMedia({ video: false, audio: audioWithId });
       } catch {
         try {
-          stream = await navigator.mediaDevices.getUserMedia({ video: false, audio: true });
-        } catch (err) {
-          if (seq === initSeqRef.current) {
-            setError(`无法访问麦克风：${String(err)}`);
-            setMicStatus('missing');
-            setHasAudioTrack(false);
+          stream = await navigator.mediaDevices.getUserMedia({ video: false, audio: baseAudio });
+        } catch {
+          try {
+            stream = await navigator.mediaDevices.getUserMedia({ video: false, audio: true });
+          } catch (err) {
+            if (seq === initSeqRef.current) {
+              setError(`无法访问麦克风：${String(err)}`);
+              setMicStatus('missing');
+              setHasAudioTrack(false);
+              await refreshDevices();
+            }
+            return;
           }
-          return;
         }
       }
     } else {
@@ -384,16 +421,28 @@ export default function VideoRecorderModal({
         stream = await navigator.mediaDevices.getUserMedia({ video: videoWithId, audio: audioWithId });
       } catch {
         try {
-          stream = await navigator.mediaDevices.getUserMedia({ video: baseVideo, audio: true });
+          stream = await navigator.mediaDevices.getUserMedia({ video: baseVideo, audio: baseAudio });
         } catch {
           try {
-            stream = await navigator.mediaDevices.getUserMedia({ video: baseVideo, audio: false });
-          } catch (err) {
-            if (seq === initSeqRef.current) {
-              setError(`无法访问摄像头：${String(err)}`);
-              setMicStatus('missing');
+            stream = await navigator.mediaDevices.getUserMedia({ video: baseVideo, audio: true });
+          } catch {
+            try {
+              stream = await navigator.mediaDevices.getUserMedia({ video: baseVideo, audio: false });
+            } catch (err) {
+              if (seq === initSeqRef.current) {
+                // Auto-fallback to audio-only mode on camera-less machines (e.g. ThinkPad X61s).
+                if (!autoAudioFallbackRef.current) {
+                  autoAudioFallbackRef.current = true;
+                  cameraEnabledRef.current = false;
+                  setCameraEnabled(false);
+                  return;
+                }
+                setError(`无法访问摄像头：${String(err)}`);
+                setMicStatus('missing');
+                await refreshDevices();
+              }
+              return;
             }
-            return;
           }
         }
       }
@@ -431,6 +480,7 @@ export default function VideoRecorderModal({
       recorderRef.current = null;
       stopStream();
       cameraEnabledRef.current = true;
+      autoAudioFallbackRef.current = false;
       setCameraEnabled(true);
       setRecordedMode('video');
       setStatus('idle');
@@ -490,7 +540,8 @@ export default function VideoRecorderModal({
       setError(audioOnly ? '麦克风尚未就绪，请检查系统麦克风权限' : '摄像头尚未就绪，请检查系统摄像头与麦克风权限');
       return;
     }
-    const hasAudio = stream.getAudioTracks().some(t => t.readyState === 'live' && t.enabled);
+    const liveAudioTrack = stream.getAudioTracks().find(t => t.readyState === 'live' && t.enabled);
+    const hasAudio = Boolean(liveAudioTrack);
     if (audioOnly && !hasAudio) {
       setError('未检测到可用麦克风，无法仅录制音频');
       return;
@@ -498,10 +549,34 @@ export default function VideoRecorderModal({
     const picked = audioOnly ? pickSupportedAudioMime() : pickSupportedMime();
     try {
       audioCtxRef.current?.resume().catch(() => {});
+      stopAudioRecordRelay();
       chunksRef.current = [];
       let totalSize = 0;
       setRecordedHasAudio(hasAudio);
       setRecordedMode(audioOnly ? 'audio' : 'video');
+
+      // Work around WebKitGTK 2.50 GStreamer MediaRecorder bug where a hardware mic track
+      // reports sampleRate === 0 and causes encodebin to set invalid restriction caps (rate=0).
+      // When sampleRate is 0/missing, relay audio via AudioContext's MediaStreamDestinationNode
+      // which always carries a valid non-zero sample rate.
+      let recordStream: MediaStream = stream;
+      const reportedRate = liveAudioTrack?.getSettings?.().sampleRate ?? 0;
+      if (hasAudio && !(reportedRate > 0) && audioCtxRef.current) {
+        try {
+          const ctx = audioCtxRef.current;
+          const srcNode = audioSourceNodeRef.current ?? ctx.createMediaStreamSource(stream);
+          audioSourceNodeRef.current = srcNode;
+          const dest = ctx.createMediaStreamDestination();
+          srcNode.connect(dest);
+          audioRecordDestRef.current = dest;
+          recordStream = audioOnly
+            ? dest.stream
+            : new MediaStream([...stream.getVideoTracks(), ...dest.stream.getAudioTracks()]);
+        } catch {
+          // Fall back to recording raw stream if WebAudio destination is unavailable.
+          recordStream = stream;
+        }
+      }
 
       const options: MediaRecorderOptions = audioOnly
         ? {
@@ -513,7 +588,11 @@ export default function VideoRecorderModal({
             ...(hasAudio ? { audioBitsPerSecond: preset.audioBps } : {}),
             ...(picked ? { mimeType: picked.mimeType } : {}),
           };
-      const recorder = new MediaRecorder(stream, options);
+      const recorder = new MediaRecorder(recordStream, options);
+      recorder.onerror = ev => {
+        const msg = (ev as unknown as { error?: { message?: string } })?.error?.message;
+        if (msg) setError(`录制异常：${msg}`);
+      };
       recorder.ondataavailable = ev => {
         if (ev.data && ev.data.size > 0) {
           chunksRef.current.push(ev.data);
@@ -569,6 +648,7 @@ export default function VideoRecorderModal({
         setElapsed(Math.floor((Date.now() - startedAt) / 1000));
       }, 500);
     } catch (e) {
+      stopAudioRecordRelay();
       setError(`启动录制失败：${String(e)}`);
     }
   }

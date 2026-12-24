@@ -554,7 +554,8 @@ fn main() {
                 let _ = win.with_webview(|wv| {
                     use webkit2gtk::glib::object::Cast;
                     use webkit2gtk::{
-                        PermissionRequestExt, SettingsExt, UserMediaPermissionRequest, WebViewExt,
+                        DeviceInfoPermissionRequest, PermissionRequestExt, SettingsExt,
+                        UserMediaPermissionRequest, WebViewExt,
                     };
                     let inner = wv.inner();
                     if let Some(settings) = inner.settings() {
@@ -563,7 +564,9 @@ fn main() {
                         settings.set_enable_mediasource(true);
                     }
                     inner.connect_permission_request(|_wv, request| {
-                        if request.downcast_ref::<UserMediaPermissionRequest>().is_some() {
+                        if request.downcast_ref::<UserMediaPermissionRequest>().is_some()
+                            || request.downcast_ref::<DeviceInfoPermissionRequest>().is_some()
+                        {
                             request.allow();
                             true
                         } else {
