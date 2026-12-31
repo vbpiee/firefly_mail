@@ -625,20 +625,19 @@ pub fn issue_receipt(
     ensure!(jcs(&r)?.len() <= 1024, "receipt too large");
     Ok(r)
 }
-pub fn verify_receipt(
+pub fn verify_receipt_for_verified_header(
     r: &Receipt,
     h: &Header,
-    sender: &PublicIdentity,
+    h_hash: &str,
     receiver: &PublicIdentity,
 ) -> Result<()> {
-    verify_header(h, sender)?;
     let (ed, _) = receiver.validate()?;
     ensure!(
         jcs(r)?.len() <= 1024
             && r.v == 31
             && r.confirmed_at <= MAX_INT
             && r.target_mail_id == h.mail_id
-            && r.header_hash == header_hash(h)?
+            && r.header_hash == h_hash
             && r.expires_at == h.expires_at
             && r.receiver_fp == receiver.pk_fp
             && h.recipient_type == "DIRECT"
@@ -648,6 +647,16 @@ pub fn verify_receipt(
     let sig = Signature::from_slice(&unb64(&r.signature, 64)?)?;
     VerifyingKey::from_bytes(&ed)?.verify_strict(&receipt_input(r)?, &sig)?;
     Ok(())
+}
+pub fn verify_receipt(
+    r: &Receipt,
+    h: &Header,
+    sender: &PublicIdentity,
+    receiver: &PublicIdentity,
+) -> Result<()> {
+    verify_header(h, sender)?;
+    let h_hash = header_hash(h)?;
+    verify_receipt_for_verified_header(r, h, &h_hash, receiver)
 }
 
 #[cfg(test)]

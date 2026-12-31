@@ -123,8 +123,9 @@ pub fn usb_init(path: String, kind: String, state: State<AppState>) -> Result<()
     if path.try_exists().map_err(|e|e.to_string())? {return Err("该目录已存在，请重新选盘".into())}
     let stage=tempfile::Builder::new().prefix(".firefly-init-").tempdir_in(parent).map_err(|e|e.to_string())?;
     node.register_owned_usb(session,&config.usb_uuid,key.as_bytes()).map_err(|e|e.to_string())?;
-    media::publish(stage.path(),None,Some(&bytes),&Snapshot::default(),true,||true).map_err(|e|e.to_string())?;
+    let commit = media::publish(stage.path(),None,Some(&bytes),&Snapshot::default(),true,||true).map_err(|e|e.to_string())?;
     fs::rename(stage.path(),path).map_err(|e|e.to_string())?;
+    node.remember_volume_meta(&commit, &config, &bytes).map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -134,9 +135,9 @@ pub fn usb_bind(path: String, uuid: String, mut members: Vec<String>, state: Sta
     let session = current.as_ref().ok_or("账号已锁定")?;
     let node = state.node.lock().map_err(|e|e.to_string())?;
     let path = Path::new(&path);
-    let old = media::recover(path).map_err(|e|e.to_string())?;
+    let old = media::recover_index(path).map_err(|e|e.to_string())?;
     if old.config.usb_uuid != uuid || old.config.usb_type != "FIREFLY_NODE" {return Err("盘标识已变化，请重新选择".into())}
-    node.remember_volume(&old).map_err(|e|e.to_string())?;
+    node.remember_volume_meta(&old.commit, &old.config, &old.config_bytes).map_err(|e|e.to_string())?;
     let secret = Zeroizing::new(node.usb_owner_secret(session,&uuid).map_err(|_|"只有归属账号可更新绑定")?);
     let key = SigningKey::from_bytes(secret.as_slice().try_into().map_err(|_|"无效的管理密钥")?);
     let ids = node.account_identities(session).map_err(|e|e.to_string())?;
@@ -148,7 +149,33 @@ pub fn usb_bind(path: String, uuid: String, mut members: Vec<String>, state: Sta
     members.dedup();
     let config = UsbConfig::signed(&key,"FIREFLY_NODE",old.config.revision.checked_add(1).ok_or("配置版本溢出")?,members).map_err(|e|e.to_string())?;
     let bytes = protocol::jcs(&config).map_err(|e|e.to_string())?;
-    media::publish(path,Some(&old),Some(&bytes),&old.snapshot,true,||true).map_err(|e|e.to_string())?;
+    let commit = media::publish_streaming(
+        path,
+        Some(media::PreviousMeta {
+            commit: &old.commit,
+            config: &old.config,
+            config_bytes: &old.config_bytes,
+            users: &old.users,
+            index: &old.index,
+            receipts: &old.receipts,
+            payload_lens: &old.payload_lens,
+            read_only: old.read_only,
+        }),
+        Some(&bytes),
+        &media::SnapshotMeta {
+            users: &old.users,
+            index: &old.index,
+            receipts: &old.receipts,
+            payload_lens: &old.payload_lens,
+        },
+        |id| Ok(media::PayloadData::CopyFile(media::payload_file_path(&old.gen_dir, id)?)),
+        true,
+        || true,
+        None,
+        None,
+    )
+    .map_err(|e| e.to_string())?;
+    node.remember_volume_meta(&commit, &config, &bytes).map_err(|e| e.to_string())?;
     node.set_usb_members(session,&uuid,&config.bound_mail_fps).map_err(|e|e.to_string())
 }
 
@@ -203,6 +230,22 @@ pub(crate) fn check_export_space(available: u64, required_bytes: u64) -> Result<
     Ok(())
 }
 
+pub(crate) fn validate_distribution_manifest(
+    names: &std::collections::BTreeSet<&str>,
+) -> Result<(), String> {
+    for required in [
+        "FireflyMail_macOS_Universal.dmg",
+        "FireflyMail_Win_Portable.exe",
+        "verify.html",
+        "INSTALL.md",
+    ] {
+        if !names.contains(required) {
+            return Err(format!("分发包缺少 {required}"));
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub fn export_distribution(source:String,path:String,state:State<AppState>) -> Result<String,String> {
     use base64::{Engine,engine::general_purpose::STANDARD};
@@ -232,9 +275,7 @@ pub fn export_distribution(source:String,path:String,state:State<AppState>) -> R
         total_bytes = total_bytes.checked_add(meta.len()).ok_or("分发包总大小溢出")?;
         entries.push((digest, name));
     }
-    for required in ["FireflyMail_Windows_x64_Setup.exe","FireflyMail_macOS_Universal.dmg","FireflyMail_Win_Portable.exe","MicrosoftEdgeWebView2RuntimeInstallerX64.exe","verify.html","INSTALL.md"] {
-        if !names.contains(required) {return Err(format!("分发包缺少 {required}"))}
-    }
+    validate_distribution_manifest(&names)?;
     let available = media::available_space(root).map_err(|e| format!("无法读取 U 盘剩余容量：{e}"))?;
     check_export_space(available, total_bytes)?;
     let stage=tempfile::Builder::new().prefix(".installers-").tempdir_in(root).map_err(|e|e.to_string())?;
@@ -257,7 +298,8 @@ pub fn export_distribution(source:String,path:String,state:State<AppState>) -> R
 
 #[cfg(test)]
 mod tests {
-    use super::check_export_space;
+    use super::{check_export_space, validate_distribution_manifest};
+    use std::collections::BTreeSet;
 
     #[test]
     fn rejects_insufficient_usb_space_before_copy() {
@@ -272,5 +314,40 @@ mod tests {
         assert!(firefly_mail::media::validate_init_filesystem("CORE_NODE", Some("NTFS")).is_err());
         assert!(firefly_mail::media::validate_init_filesystem("CORE_NODE", Some("exFAT")).is_ok());
         assert!(firefly_mail::media::validate_init_filesystem("FIREFLY_NODE", Some("NTFS")).is_ok());
+    }
+
+    #[test]
+    fn distribution_manifest_accepts_streamlined_v101_plus_and_legacy_sets() {
+        let streamlined: BTreeSet<&str> = [
+            "FireflyMail_Win_Portable.exe",
+            "FireflyMail_macOS_Universal.dmg",
+            "INSTALL.md",
+            "LICENSE",
+            "verify.html",
+        ]
+        .into_iter()
+        .collect();
+        assert!(validate_distribution_manifest(&streamlined).is_ok());
+
+        let mut legacy = streamlined.clone();
+        legacy.insert("FireflyMail_Windows_x64_Setup.exe");
+        legacy.insert("MicrosoftEdgeWebView2RuntimeInstallerX64.exe");
+        assert!(validate_distribution_manifest(&legacy).is_ok());
+
+        let mut missing_dmg = streamlined.clone();
+        missing_dmg.remove("FireflyMail_macOS_Universal.dmg");
+        let err = validate_distribution_manifest(&missing_dmg).unwrap_err();
+        assert!(err.contains("FireflyMail_macOS_Universal.dmg"));
+
+        // Verify the actual release/v1.0.1/SHA256SUMS.txt manifest passes if present in repo.
+        let rel = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../release/v1.0.1/SHA256SUMS.txt");
+        if let Ok(raw) = std::fs::read_to_string(&rel) {
+            let names: BTreeSet<&str> = raw
+                .lines()
+                .filter_map(|line| line.split_once("  ").map(|(_, name)| name))
+                .collect();
+            assert!(validate_distribution_manifest(&names).is_ok());
+        }
     }
 }

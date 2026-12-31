@@ -1,0 +1,2131 @@
+{
+  "checks": [
+    {
+      "category": "并发与介质一致性",
+      "detail": "F0a：F0 进程挂起于提交前，C0 并发同步结果 = 被拒绝（Io(Os { code: 35, kind: WouldBlock, message: \"Resource temporarily unavailable\" })）；挂起进程恢复后退出码 Some(0)，介质 gen 10→11 read_only=false",
+      "id": "P-LOCK",
+      "status": "Pass",
+      "title": "同一 U 盘跨进程并发写互斥"
+    },
+    {
+      "category": "防回退与分叉",
+      "detail": "F0a：克隆 gen=11，节点同步后真盘 gen=12；克隆盘再同步结果 = 被接受并分叉出 gen=12（对应审计 M-USB-2：发布新代后未推进 desktop_volumes 水线）",
+      "id": "P-ROLLBACK-1",
+      "status": "Known",
+      "title": "节点刚写出新一代后立即插入旧代克隆盘"
+    },
+    {
+      "category": "防回退与分叉",
+      "detail": "克隆 gen=12，真盘经两次同步至 gen=13→14；克隆盘同步结果 = 被拒绝（检测到已知提交回退或分叉，请保留两边数据）",
+      "id": "P-ROLLBACK-2",
+      "status": "Pass",
+      "title": "已见过更新代际后插入旧代克隆盘"
+    },
+    {
+      "category": "准入与配额",
+      "detail": "8 条已完结 EVIDENCE + 1 封 URGENT CARRY 同步至全新骨干节点：admitted=5，rejected='冷启动限流 4'，唯一在途 URGENT 入池=false（对应审计 H-USB-1：import_records 先于回执准入 EVIDENCE 耗尽冷启动配额）",
+      "id": "P-EVIDENCE-COLD",
+      "status": "Known",
+      "title": "历史 EVIDENCE 墓碑不得耗尽 cold_limit 拒收唯一在途 URGENT 新信"
+    },
+    {
+      "category": "准入与配额",
+      "detail": "上游骨干盘 deferred=0；下游同步报告 public_received=1，实际 public_mail() 可见=1 封",
+      "id": "P-PUB-EVIDENCE",
+      "status": "Info",
+      "title": "PUBLIC 邮件降级为 EVIDENCE 后下游节点不得产生幽灵收信计数"
+    },
+    {
+      "category": "介质健康",
+      "detail": "3 次连续无新信同步盘上 CARRY 变化：[4, 2, 0]，deferred：[0, 2, 4]（对应审计 H-USB-2：disk_budget 未按物理总容量 1/3 封顶，双代并存引发自我淘汰）",
+      "id": "P-DISK-OSC",
+      "status": "Known",
+      "title": "有限容量实盘（64 MiB ExFAT）连续无新信同步不发生双代自我震荡淘汰"
+    },
+    {
+      "category": "资源与性能",
+      "detail": "C1：中转池载荷 1.0 MiB，探针盘载荷 1.0 MiB；基线 RSS 66 MiB，写盘 71 MiB，重读重写 72 MiB；每字节载荷约 5.85× 内存；外推萤火 512 MiB 满盘峰值 ≈ 3060 MiB（X61s 1.9 GiB），骨干 2 GiB ≈ 12040 MiB（≥8 GB 门槛）",
+      "id": "P-MEM",
+      "status": "Info",
+      "title": "满载 U 盘同步内存峰值（子进程 ru_maxrss）"
+    },
+    {
+      "category": "投递可靠性",
+      "detail": "SLO ≥99.5% / P95 ≤36h。29 封 / 29 收件位：按时送达 29（100.00%），逾期 0，未送达 0；P50 9.9h P95 26.8h P99 44.7h 最长 44.7h；集齐回执 100.00%（回执 P95 46.0h）",
+      "id": "C-DELIV-INTRA",
+      "status": "Pass",
+      "title": "同骨干区域加密私信送达率与 P95 时延"
+    },
+    {
+      "category": "投递可靠性",
+      "detail": "SLO ≥99.5% / P95 ≤72h。16 封 / 19 收件位：按时送达 19（100.00%），逾期 0，未送达 0；P50 21.5h P95 35.3h P99 57.5h 最长 57.5h；集齐回执 100.00%（回执 P95 57.8h）",
+      "id": "C-DELIV-CROSS",
+      "status": "Pass",
+      "title": "跨骨干区域（多跳）加密私信送达率与 P95 时延"
+    },
+    {
+      "category": "投递可靠性",
+      "detail": "SLO ≥99.0%，实测 45/45 (100.00%)",
+      "id": "C-ACK",
+      "status": "Pass",
+      "title": "送达后回执回传闭环率"
+    },
+    {
+      "category": "投递可靠性",
+      "detail": "2 封 / 2 收件位：按时送达 2（100.00%），逾期 0，未送达 0；P50 2.8h P95 2.8h P99 2.8h 最长 2.8h；集齐回执 100.00%（回执 P95 5.5h）",
+      "id": "C-URGENT",
+      "status": "Pass",
+      "title": "加急邮件送达"
+    },
+    {
+      "category": "投递可靠性",
+      "detail": "3 封公共邮件，有效期内平均覆盖 100.0% 节点（SLO ≥95%）",
+      "id": "C-PUBLIC",
+      "status": "Pass",
+      "title": "公共邮件全网覆盖率"
+    },
+    {
+      "category": "冗余度",
+      "detail": "故障窗口：丢盘 B01-1、丢盘 F0a。45 封 / 48 收件位：按时送达 48（100.00%），逾期 0，未送达 0；P50 13.3h P95 35.3h P99 57.5h 最长 57.5h；集齐回执 100.00%（回执 P95 52.2h）",
+      "id": "C-REDUNDANCY",
+      "status": "Pass",
+      "title": "故障窗口内发出邮件的送达率"
+    },
+    {
+      "category": "安全不变量",
+      "detail": "全程 0 违规",
+      "id": "C-INV",
+      "status": "Pass",
+      "title": "锁屏零签收 / 错投 / 未送达先签收 / 回执早于送达"
+    },
+    {
+      "category": "数据完整性",
+      "detail": "抽查 48 份，异常 0：",
+      "id": "C-ARCHIVE",
+      "status": "Pass",
+      "title": "收件人个人存档解密内容与原文逐字节一致（抽样）"
+    },
+    {
+      "category": "数据完整性",
+      "detail": "全部一致（已排除整机重建节点）",
+      "id": "C-SENT",
+      "status": "Pass",
+      "title": "发件人 SENT 存档数量与发信总账一致"
+    },
+    {
+      "category": "运输回收",
+      "detail": "已集齐回执邮件回收 100.0%，回收滞后 P50 11.1h",
+      "id": "C-RECLAIM",
+      "status": "Pass",
+      "title": "全员签收邮件从骨干中转池与在役 U 盘回收载荷"
+    },
+    {
+      "category": "运输回收",
+      "detail": "中转池残留：无；U 盘残留：无",
+      "id": "C-EXPIRY",
+      "status": "Pass",
+      "title": "超期（TTL+12h）条目从中转池与 U 盘清除"
+    },
+    {
+      "category": "介质健康",
+      "detail": "在役 U 盘共 2 个 .orphan-* 目录，占用 0.50 MiB（对应审计 H-USB-2：提交成功后从不清理，长期运营将耗尽小容量 U 盘）",
+      "id": "C-ORPHAN",
+      "status": "Known",
+      "title": "U 盘 .orphan-* 残留目录（断电/中断写入后）"
+    },
+    {
+      "category": "断电容错",
+      "detail": "注入 4 次（实际杀死 4 次，含「新代写完未切换」窗口 2 次）；恢复失败 0",
+      "id": "C-CRASH",
+      "status": "Pass",
+      "title": "同步中途 SIGKILL 后重新插盘可恢复、数据不坏"
+    },
+    {
+      "category": "可用性",
+      "detail": "491 次同步中非预期失败 0 次（另预期位翻转只读拦截 0 次）；骨干停机期间到站错过交换 0 次；分类：",
+      "id": "C-SYNC-ERR",
+      "status": "Pass",
+      "title": "同步失败次数（非故意故障）"
+    },
+    {
+      "category": "资源与性能",
+      "detail": "全部 P50 114ms / P99 273ms；骨干 U 盘 P99 281ms（SLO ≤20000ms）；骨干 U 盘最大占用 3.6 MiB",
+      "id": "C-SYNC-PERF",
+      "status": "Pass",
+      "title": "单次同步耗时 P99"
+    },
+    {
+      "category": "抗压",
+      "detail": "策略 Default；骨干节点拒收：{\"信封校验\": 110}；萤火节点拒收：{\"信封校验\": 68}；合计 信封校验×110、信封校验×68（注：配额拒收后邮件仍留在发件侧，靠后续同步重试；若同时出现送达率不达标，说明默认配额不足以承载该负载）",
+      "id": "C-ADMISSION",
+      "status": "Pass",
+      "title": "准入拒收统计（策略容量天花板）"
+    },
+    {
+      "category": "可用性",
+      "detail": "无",
+      "id": "C-COMPOSE",
+      "status": "Pass",
+      "title": "写信提交失败"
+    }
+  ],
+  "crashes": [
+    {
+      "at": 1798840046,
+      "drive": "F0a",
+      "gen_after_crash": 6,
+      "gen_before": 6,
+      "killed": true,
+      "mode": "BeforeCommit",
+      "node": "F0",
+      "orphan_bytes_after": 222405,
+      "orphans_after": 2,
+      "read_only_after_crash": false,
+      "recovered": true,
+      "recovery_error": ""
+    },
+    {
+      "at": 1798891657,
+      "drive": "B01-2",
+      "gen_after_crash": 8,
+      "gen_before": 7,
+      "killed": true,
+      "mode": "Random",
+      "node": "C1",
+      "orphan_bytes_after": 0,
+      "orphans_after": 0,
+      "read_only_after_crash": false,
+      "recovered": true,
+      "recovery_error": ""
+    },
+    {
+      "at": 1798963358,
+      "drive": "F2a",
+      "gen_after_crash": 13,
+      "gen_before": 13,
+      "killed": true,
+      "mode": "BeforeCommit",
+      "node": "F2",
+      "orphan_bytes_after": 523762,
+      "orphans_after": 2,
+      "read_only_after_crash": false,
+      "recovered": true,
+      "recovery_error": ""
+    },
+    {
+      "at": 1798996381,
+      "drive": "F2b",
+      "gen_after_crash": 16,
+      "gen_before": 16,
+      "killed": true,
+      "mode": "Random",
+      "node": "F2",
+      "orphan_bytes_after": 0,
+      "orphans_after": 0,
+      "read_only_after_crash": false,
+      "recovered": true,
+      "recovery_error": ""
+    }
+  ],
+  "daily_drives": [
+    {
+      "carry": 0,
+      "day": 0,
+      "drive": "F0a",
+      "evidence": 0,
+      "generation": 1,
+      "orphans": 0,
+      "payload_mib": 0.0,
+      "total_mib": 0.04013347625732422
+    },
+    {
+      "carry": 0,
+      "day": 0,
+      "drive": "F0b",
+      "evidence": 0,
+      "generation": 1,
+      "orphans": 0,
+      "payload_mib": 0.0,
+      "total_mib": 0.04013347625732422
+    },
+    {
+      "carry": 0,
+      "day": 0,
+      "drive": "F1a",
+      "evidence": 0,
+      "generation": 1,
+      "orphans": 0,
+      "payload_mib": 0.0,
+      "total_mib": 0.040069580078125
+    },
+    {
+      "carry": 0,
+      "day": 0,
+      "drive": "F2a",
+      "evidence": 0,
+      "generation": 1,
+      "orphans": 0,
+      "payload_mib": 0.0,
+      "total_mib": 0.04000568389892578
+    },
+    {
+      "carry": 0,
+      "day": 0,
+      "drive": "F2b",
+      "evidence": 0,
+      "generation": 1,
+      "orphans": 0,
+      "payload_mib": 0.0,
+      "total_mib": 0.04000568389892578
+    },
+    {
+      "carry": 0,
+      "day": 0,
+      "drive": "F3a",
+      "evidence": 0,
+      "generation": 1,
+      "orphans": 0,
+      "payload_mib": 0.0,
+      "total_mib": 0.040069580078125
+    },
+    {
+      "carry": 0,
+      "day": 0,
+      "drive": "B01-1",
+      "evidence": 0,
+      "generation": 1,
+      "orphans": 0,
+      "payload_mib": 0.0,
+      "total_mib": 0.03993988037109375
+    },
+    {
+      "carry": 0,
+      "day": 0,
+      "drive": "B01-2",
+      "evidence": 0,
+      "generation": 1,
+      "orphans": 0,
+      "payload_mib": 0.0,
+      "total_mib": 0.03993988037109375
+    },
+    {
+      "carry": 1,
+      "day": 1,
+      "drive": "F0a",
+      "evidence": 3,
+      "generation": 7,
+      "orphans": 2,
+      "payload_mib": 0.17442607879638672,
+      "total_mib": 0.7719764709472656
+    },
+    {
+      "carry": 3,
+      "day": 1,
+      "drive": "F0b",
+      "evidence": 0,
+      "generation": 7,
+      "orphans": 0,
+      "payload_mib": 0.2754831314086914,
+      "total_mib": 0.6473798751831055
+    },
+    {
+      "carry": 2,
+      "day": 1,
+      "drive": "F1a",
+      "evidence": 0,
+      "generation": 7,
+      "orphans": 0,
+      "payload_mib": 0.18033790588378906,
+      "total_mib": 0.45723533630371094
+    },
+    {
+      "carry": 1,
+      "day": 1,
+      "drive": "F2a",
+      "evidence": 0,
+      "generation": 7,
+      "orphans": 0,
+      "payload_mib": 0.17442607879638672,
+      "total_mib": 0.43488502502441406
+    },
+    {
+      "carry": 1,
+      "day": 1,
+      "drive": "F2b",
+      "evidence": 0,
+      "generation": 7,
+      "orphans": 0,
+      "payload_mib": 0.17442607879638672,
+      "total_mib": 0.43488502502441406
+    },
+    {
+      "carry": 5,
+      "day": 1,
+      "drive": "F3a",
+      "evidence": 2,
+      "generation": 7,
+      "orphans": 0,
+      "payload_mib": 0.47800159454345703,
+      "total_mib": 1.068314552307129
+    },
+    {
+      "carry": 3,
+      "day": 1,
+      "drive": "B01-1",
+      "evidence": 2,
+      "generation": 5,
+      "orphans": 0,
+      "payload_mib": 0.18658447265625,
+      "total_mib": 2.0182838439941406
+    },
+    {
+      "carry": 2,
+      "day": 1,
+      "drive": "B01-2",
+      "evidence": 1,
+      "generation": 5,
+      "orphans": 0,
+      "payload_mib": 1.7252197265625,
+      "total_mib": 3.5502490997314453
+    },
+    {
+      "carry": 2,
+      "day": 2,
+      "drive": "F0a",
+      "evidence": 6,
+      "generation": 17,
+      "orphans": 2,
+      "payload_mib": 0.1811809539794922,
+      "total_mib": 0.6928424835205078
+    },
+    {
+      "carry": 3,
+      "day": 2,
+      "drive": "F0b",
+      "evidence": 5,
+      "generation": 13,
+      "orphans": 0,
+      "payload_mib": 0.3638572692871094,
+      "total_mib": 0.8453130722045898
+    },
+    {
+      "carry": 3,
+      "day": 2,
+      "drive": "F1a",
+      "evidence": 3,
+      "generation": 13,
+      "orphans": 0,
+      "payload_mib": 0.3186321258544922,
+      "total_mib": 0.7519283294677734
+    },
+    {
+      "carry": 3,
+      "day": 2,
+      "drive": "F2a",
+      "evidence": 0,
+      "generation": 13,
+      "orphans": 0,
+      "payload_mib": 0.46552467346191406,
+      "total_mib": 1.0374641418457031
+    },
+    {
+      "carry": 2,
+      "day": 2,
+      "drive": "F2b",
+      "evidence": 1,
+      "generation": 13,
+      "orphans": 0,
+      "payload_mib": 0.45964622497558594,
+      "total_mib": 1.0188045501708984
+    },
+    {
+      "carry": 4,
+      "day": 2,
+      "drive": "F3a",
+      "evidence": 8,
+      "generation": 13,
+      "orphans": 0,
+      "payload_mib": 0.18936538696289062,
+      "total_mib": 0.8036975860595703
+    },
+    {
+      "carry": 4,
+      "day": 2,
+      "drive": "B01-2",
+      "evidence": 13,
+      "generation": 10,
+      "orphans": 0,
+      "payload_mib": 0.3784637451171875,
+      "total_mib": 0.8936958312988281
+    },
+    {
+      "carry": 5,
+      "day": 3,
+      "drive": "F0b",
+      "evidence": 8,
+      "generation": 19,
+      "orphans": 0,
+      "payload_mib": 0.7254505157470703,
+      "total_mib": 1.263920783996582
+    },
+    {
+      "carry": 6,
+      "day": 3,
+      "drive": "F1a",
+      "evidence": 6,
+      "generation": 16,
+      "orphans": 0,
+      "payload_mib": 0.5505256652832031,
+      "total_mib": 1.063187599182129
+    },
+    {
+      "carry": 3,
+      "day": 3,
+      "drive": "F2a",
+      "evidence": 3,
+      "generation": 19,
+      "orphans": 2,
+      "payload_mib": 0.1865997314453125,
+      "total_mib": 1.2084875106811523
+    },
+    {
+      "carry": 3,
+      "day": 3,
+      "drive": "F2b",
+      "evidence": 2,
+      "generation": 19,
+      "orphans": 0,
+      "payload_mib": 0.1865997314453125,
+      "total_mib": 0.4847431182861328
+    },
+    {
+      "carry": 6,
+      "day": 3,
+      "drive": "F3a",
+      "evidence": 13,
+      "generation": 19,
+      "orphans": 0,
+      "payload_mib": 0.45953941345214844,
+      "total_mib": 1.077467918395996
+    },
+    {
+      "carry": 11,
+      "day": 3,
+      "drive": "B01-2",
+      "evidence": 28,
+      "generation": 14,
+      "orphans": 0,
+      "payload_mib": 0.5477962493896484,
+      "total_mib": 1.2089729309082031
+    },
+    {
+      "carry": 14,
+      "day": 3,
+      "drive": "B01-1#2",
+      "evidence": 25,
+      "generation": 3,
+      "orphans": 0,
+      "payload_mib": 0.8212680816650391,
+      "total_mib": 1.7558259963989258
+    },
+    {
+      "carry": 0,
+      "day": 3,
+      "drive": "F0a#2",
+      "evidence": 0,
+      "generation": 1,
+      "orphans": 0,
+      "payload_mib": 0.0,
+      "total_mib": 0.04013347625732422
+    },
+    {
+      "carry": 5,
+      "day": 4,
+      "drive": "F0b",
+      "evidence": 10,
+      "generation": 22,
+      "orphans": 0,
+      "payload_mib": 0.3512582778930664,
+      "total_mib": 1.0461673736572266
+    },
+    {
+      "carry": 5,
+      "day": 4,
+      "drive": "F1a",
+      "evidence": 11,
+      "generation": 22,
+      "orphans": 0,
+      "payload_mib": 0.35511207580566406,
+      "total_mib": 1.0441722869873047
+    },
+    {
+      "carry": 2,
+      "day": 4,
+      "drive": "F2a",
+      "evidence": 3,
+      "generation": 25,
+      "orphans": 2,
+      "payload_mib": 0.012173652648925781,
+      "total_mib": 0.8158016204833984
+    },
+    {
+      "carry": 2,
+      "day": 4,
+      "drive": "F2b",
+      "evidence": 3,
+      "generation": 25,
+      "orphans": 0,
+      "payload_mib": 0.012173652648925781,
+      "total_mib": 0.1292896270751953
+    },
+    {
+      "carry": 4,
+      "day": 4,
+      "drive": "F3a",
+      "evidence": 16,
+      "generation": 25,
+      "orphans": 0,
+      "payload_mib": 0.023359298706054688,
+      "total_mib": 0.7194080352783203
+    },
+    {
+      "carry": 10,
+      "day": 4,
+      "drive": "B01-2",
+      "evidence": 37,
+      "generation": 18,
+      "orphans": 0,
+      "payload_mib": 0.899357795715332,
+      "total_mib": 1.8790607452392578
+    },
+    {
+      "carry": 11,
+      "day": 4,
+      "drive": "B01-1#2",
+      "evidence": 37,
+      "generation": 7,
+      "orphans": 0,
+      "payload_mib": 1.0737838745117188,
+      "total_mib": 2.4179258346557617
+    },
+    {
+      "carry": 5,
+      "day": 4,
+      "drive": "F0a#2",
+      "evidence": 10,
+      "generation": 7,
+      "orphans": 0,
+      "payload_mib": 0.3512582778930664,
+      "total_mib": 1.046163558959961
+    },
+    {
+      "carry": 2,
+      "day": 5,
+      "drive": "F0b",
+      "evidence": 11,
+      "generation": 28,
+      "orphans": 0,
+      "payload_mib": 0.012173652648925781,
+      "total_mib": 0.154815673828125
+    },
+    {
+      "carry": 3,
+      "day": 5,
+      "drive": "F1a",
+      "evidence": 12,
+      "generation": 27,
+      "orphans": 0,
+      "payload_mib": 0.1965494155883789,
+      "total_mib": 0.5308399200439453
+    },
+    {
+      "carry": 2,
+      "day": 5,
+      "drive": "F2a",
+      "evidence": 2,
+      "generation": 31,
+      "orphans": 2,
+      "payload_mib": 0.012173652648925781,
+      "total_mib": 0.6351261138916016
+    },
+    {
+      "carry": 2,
+      "day": 5,
+      "drive": "F2b",
+      "evidence": 3,
+      "generation": 31,
+      "orphans": 0,
+      "payload_mib": 0.012173652648925781,
+      "total_mib": 0.1292896270751953
+    },
+    {
+      "carry": 2,
+      "day": 5,
+      "drive": "F3a",
+      "evidence": 16,
+      "generation": 31,
+      "orphans": 0,
+      "payload_mib": 0.012173652648925781,
+      "total_mib": 0.16897106170654297
+    },
+    {
+      "carry": 4,
+      "day": 5,
+      "drive": "B01-2",
+      "evidence": 39,
+      "generation": 22,
+      "orphans": 0,
+      "payload_mib": 0.20131492614746094,
+      "total_mib": 0.779658317565918
+    },
+    {
+      "carry": 2,
+      "day": 5,
+      "drive": "B01-1#2",
+      "evidence": 40,
+      "generation": 11,
+      "orphans": 0,
+      "payload_mib": 0.012173652648925781,
+      "total_mib": 0.767207145690918
+    },
+    {
+      "carry": 2,
+      "day": 5,
+      "drive": "F0a#2",
+      "evidence": 11,
+      "generation": 13,
+      "orphans": 0,
+      "payload_mib": 0.012173652648925781,
+      "total_mib": 0.154815673828125
+    },
+    {
+      "carry": 0,
+      "day": 6,
+      "drive": "F0b",
+      "evidence": 9,
+      "generation": 34,
+      "orphans": 0,
+      "payload_mib": 0.0,
+      "total_mib": 0.10951614379882812
+    },
+    {
+      "carry": 0,
+      "day": 6,
+      "drive": "F1a",
+      "evidence": 9,
+      "generation": 31,
+      "orphans": 0,
+      "payload_mib": 0.0,
+      "total_mib": 0.10450267791748047
+    },
+    {
+      "carry": 0,
+      "day": 6,
+      "drive": "F2a",
+      "evidence": 1,
+      "generation": 37,
+      "orphans": 2,
+      "payload_mib": 0.0,
+      "total_mib": 0.5887660980224609
+    },
+    {
+      "carry": 0,
+      "day": 6,
+      "drive": "F2b",
+      "evidence": 1,
+      "generation": 37,
+      "orphans": 0,
+      "payload_mib": 0.0,
+      "total_mib": 0.08145523071289062
+    },
+    {
+      "carry": 0,
+      "day": 6,
+      "drive": "F3a",
+      "evidence": 11,
+      "generation": 37,
+      "orphans": 0,
+      "payload_mib": 0.0,
+      "total_mib": 0.11212158203125
+    },
+    {
+      "carry": 0,
+      "day": 6,
+      "drive": "B01-2",
+      "evidence": 33,
+      "generation": 26,
+      "orphans": 0,
+      "payload_mib": 0.0,
+      "total_mib": 0.16860198974609375
+    },
+    {
+      "carry": 0,
+      "day": 6,
+      "drive": "B01-1#2",
+      "evidence": 33,
+      "generation": 15,
+      "orphans": 0,
+      "payload_mib": 0.0,
+      "total_mib": 0.16860198974609375
+    },
+    {
+      "carry": 0,
+      "day": 6,
+      "drive": "F0a#2",
+      "evidence": 9,
+      "generation": 16,
+      "orphans": 0,
+      "payload_mib": 0.0,
+      "total_mib": 0.10951614379882812
+    },
+    {
+      "carry": 0,
+      "day": 7,
+      "drive": "F0b",
+      "evidence": 8,
+      "generation": 40,
+      "orphans": 0,
+      "payload_mib": 0.0,
+      "total_mib": 0.10426139831542969
+    },
+    {
+      "carry": 0,
+      "day": 7,
+      "drive": "F1a",
+      "evidence": 8,
+      "generation": 37,
+      "orphans": 0,
+      "payload_mib": 0.0,
+      "total_mib": 0.09945869445800781
+    },
+    {
+      "carry": 0,
+      "day": 7,
+      "drive": "F2a",
+      "evidence": 1,
+      "generation": 43,
+      "orphans": 2,
+      "payload_mib": 0.0,
+      "total_mib": 0.5872917175292969
+    },
+    {
+      "carry": 0,
+      "day": 7,
+      "drive": "F2b",
+      "evidence": 1,
+      "generation": 43,
+      "orphans": 0,
+      "payload_mib": 0.0,
+      "total_mib": 0.07998085021972656
+    },
+    {
+      "carry": 0,
+      "day": 7,
+      "drive": "F3a",
+      "evidence": 10,
+      "generation": 43,
+      "orphans": 0,
+      "payload_mib": 0.0,
+      "total_mib": 0.10960006713867188
+    },
+    {
+      "carry": 0,
+      "day": 7,
+      "drive": "B01-2",
+      "evidence": 26,
+      "generation": 30,
+      "orphans": 0,
+      "payload_mib": 0.0,
+      "total_mib": 0.1509552001953125
+    },
+    {
+      "carry": 0,
+      "day": 7,
+      "drive": "B01-1#2",
+      "evidence": 26,
+      "generation": 19,
+      "orphans": 0,
+      "payload_mib": 0.0,
+      "total_mib": 0.1509552001953125
+    },
+    {
+      "carry": 0,
+      "day": 7,
+      "drive": "F0a#2",
+      "evidence": 8,
+      "generation": 22,
+      "orphans": 0,
+      "payload_mib": 0.0,
+      "total_mib": 0.10426139831542969
+    },
+    {
+      "carry": 0,
+      "day": 8,
+      "drive": "F0b",
+      "evidence": 8,
+      "generation": 43,
+      "orphans": 0,
+      "payload_mib": 0.0,
+      "total_mib": 0.10426139831542969
+    },
+    {
+      "carry": 0,
+      "day": 8,
+      "drive": "F1a",
+      "evidence": 8,
+      "generation": 43,
+      "orphans": 0,
+      "payload_mib": 0.0,
+      "total_mib": 0.09945869445800781
+    },
+    {
+      "carry": 0,
+      "day": 8,
+      "drive": "F2a",
+      "evidence": 1,
+      "generation": 49,
+      "orphans": 2,
+      "payload_mib": 0.0,
+      "total_mib": 0.5872917175292969
+    },
+    {
+      "carry": 0,
+      "day": 8,
+      "drive": "F2b",
+      "evidence": 1,
+      "generation": 48,
+      "orphans": 0,
+      "payload_mib": 0.0,
+      "total_mib": 0.07998085021972656
+    },
+    {
+      "carry": 0,
+      "day": 8,
+      "drive": "F3a",
+      "evidence": 10,
+      "generation": 49,
+      "orphans": 0,
+      "payload_mib": 0.0,
+      "total_mib": 0.10960006713867188
+    },
+    {
+      "carry": 0,
+      "day": 8,
+      "drive": "B01-2",
+      "evidence": 25,
+      "generation": 34,
+      "orphans": 0,
+      "payload_mib": 0.0,
+      "total_mib": 0.14969348907470703
+    },
+    {
+      "carry": 0,
+      "day": 8,
+      "drive": "B01-1#2",
+      "evidence": 26,
+      "generation": 23,
+      "orphans": 0,
+      "payload_mib": 0.0,
+      "total_mib": 0.1509552001953125
+    },
+    {
+      "carry": 0,
+      "day": 8,
+      "drive": "F0a#2",
+      "evidence": 6,
+      "generation": 28,
+      "orphans": 0,
+      "payload_mib": 0.0,
+      "total_mib": 0.10173797607421875
+    },
+    {
+      "carry": 0,
+      "day": 9,
+      "drive": "F0b",
+      "evidence": 6,
+      "generation": 46,
+      "orphans": 0,
+      "payload_mib": 0.0,
+      "total_mib": 0.09921455383300781
+    },
+    {
+      "carry": 0,
+      "day": 9,
+      "drive": "F1a",
+      "evidence": 6,
+      "generation": 46,
+      "orphans": 0,
+      "payload_mib": 0.0,
+      "total_mib": 0.09441375732421875
+    },
+    {
+      "carry": 0,
+      "day": 9,
+      "drive": "F2a",
+      "evidence": 1,
+      "generation": 55,
+      "orphans": 2,
+      "payload_mib": 0.0,
+      "total_mib": 0.5872917175292969
+    },
+    {
+      "carry": 0,
+      "day": 9,
+      "drive": "F2b",
+      "evidence": 1,
+      "generation": 54,
+      "orphans": 0,
+      "payload_mib": 0.0,
+      "total_mib": 0.07998085021972656
+    },
+    {
+      "carry": 0,
+      "day": 9,
+      "drive": "F3a",
+      "evidence": 4,
+      "generation": 55,
+      "orphans": 0,
+      "payload_mib": 0.0,
+      "total_mib": 0.09403038024902344
+    },
+    {
+      "carry": 0,
+      "day": 9,
+      "drive": "B01-2",
+      "evidence": 18,
+      "generation": 38,
+      "orphans": 0,
+      "payload_mib": 0.0,
+      "total_mib": 0.13077735900878906
+    },
+    {
+      "carry": 0,
+      "day": 9,
+      "drive": "B01-1#2",
+      "evidence": 16,
+      "generation": 27,
+      "orphans": 0,
+      "payload_mib": 0.0,
+      "total_mib": 0.12825584411621094
+    },
+    {
+      "carry": 0,
+      "day": 9,
+      "drive": "F0a#2",
+      "evidence": 6,
+      "generation": 31,
+      "orphans": 0,
+      "payload_mib": 0.0,
+      "total_mib": 0.09921455383300781
+    },
+    {
+      "carry": 0,
+      "day": 10,
+      "drive": "F0b",
+      "evidence": 3,
+      "generation": 52,
+      "orphans": 0,
+      "payload_mib": 0.0,
+      "total_mib": 0.09121322631835938
+    },
+    {
+      "carry": 0,
+      "day": 10,
+      "drive": "F1a",
+      "evidence": 4,
+      "generation": 51,
+      "orphans": 0,
+      "payload_mib": 0.0,
+      "total_mib": 0.08895111083984375
+    },
+    {
+      "carry": 0,
+      "day": 10,
+      "drive": "F2a",
+      "evidence": 0,
+      "generation": 61,
+      "orphans": 2,
+      "payload_mib": 0.0,
+      "total_mib": 0.5835380554199219
+    },
+    {
+      "carry": 0,
+      "day": 10,
+      "drive": "F2b",
+      "evidence": 0,
+      "generation": 60,
+      "orphans": 0,
+      "payload_mib": 0.0,
+      "total_mib": 0.07622718811035156
+    },
+    {
+      "carry": 0,
+      "day": 10,
+      "drive": "F3a",
+      "evidence": 3,
+      "generation": 61,
+      "orphans": 0,
+      "payload_mib": 0.0,
+      "total_mib": 0.09108734130859375
+    },
+    {
+      "carry": 0,
+      "day": 10,
+      "drive": "B01-2",
+      "evidence": 8,
+      "generation": 42,
+      "orphans": 0,
+      "payload_mib": 0.0,
+      "total_mib": 0.10596752166748047
+    },
+    {
+      "carry": 0,
+      "day": 10,
+      "drive": "B01-1#2",
+      "evidence": 9,
+      "generation": 31,
+      "orphans": 0,
+      "payload_mib": 0.0,
+      "total_mib": 0.10722732543945312
+    },
+    {
+      "carry": 0,
+      "day": 10,
+      "drive": "F0a#2",
+      "evidence": 3,
+      "generation": 34,
+      "orphans": 0,
+      "payload_mib": 0.0,
+      "total_mib": 0.09121322631835938
+    },
+    {
+      "carry": 0,
+      "day": 11,
+      "drive": "F0b",
+      "evidence": 0,
+      "generation": 58,
+      "orphans": 0,
+      "payload_mib": 0.0,
+      "total_mib": 0.07648277282714844
+    },
+    {
+      "carry": 0,
+      "day": 11,
+      "drive": "F1a",
+      "evidence": 0,
+      "generation": 58,
+      "orphans": 0,
+      "payload_mib": 0.0,
+      "total_mib": 0.07635498046875
+    },
+    {
+      "carry": 0,
+      "day": 11,
+      "drive": "F2a",
+      "evidence": 0,
+      "generation": 67,
+      "orphans": 2,
+      "payload_mib": 0.0,
+      "total_mib": 0.5835380554199219
+    },
+    {
+      "carry": 0,
+      "day": 11,
+      "drive": "F2b",
+      "evidence": 0,
+      "generation": 67,
+      "orphans": 0,
+      "payload_mib": 0.0,
+      "total_mib": 0.07622718811035156
+    },
+    {
+      "carry": 0,
+      "day": 11,
+      "drive": "F3a",
+      "evidence": 0,
+      "generation": 67,
+      "orphans": 0,
+      "payload_mib": 0.0,
+      "total_mib": 0.07635498046875
+    },
+    {
+      "carry": 0,
+      "day": 11,
+      "drive": "B01-2",
+      "evidence": 0,
+      "generation": 46,
+      "orphans": 0,
+      "payload_mib": 0.0,
+      "total_mib": 0.0760955810546875
+    },
+    {
+      "carry": 0,
+      "day": 11,
+      "drive": "B01-1#2",
+      "evidence": 0,
+      "generation": 35,
+      "orphans": 0,
+      "payload_mib": 0.0,
+      "total_mib": 0.0760955810546875
+    },
+    {
+      "carry": 0,
+      "day": 11,
+      "drive": "F0a#2",
+      "evidence": 0,
+      "generation": 39,
+      "orphans": 0,
+      "payload_mib": 0.0,
+      "total_mib": 0.07648277282714844
+    }
+  ],
+  "daily_relay": [
+    {
+      "day": 0,
+      "db_mib": 1.1080245971679688,
+      "node": "C0",
+      "relay_active": 0,
+      "relay_payload_mib": 0.0,
+      "relay_rows": 0,
+      "untrusted_active": 0,
+      "wait_unlock": 0
+    },
+    {
+      "day": 0,
+      "db_mib": 0.9587173461914062,
+      "node": "C1",
+      "relay_active": 0,
+      "relay_payload_mib": 0.0,
+      "relay_rows": 0,
+      "untrusted_active": 0,
+      "wait_unlock": 0
+    },
+    {
+      "day": 0,
+      "db_mib": 1.0805206298828125,
+      "node": "F0",
+      "relay_active": 0,
+      "relay_payload_mib": 0.0,
+      "relay_rows": 0,
+      "untrusted_active": 0,
+      "wait_unlock": 0
+    },
+    {
+      "day": 0,
+      "db_mib": 1.0962371826171875,
+      "node": "F1",
+      "relay_active": 0,
+      "relay_payload_mib": 0.0,
+      "relay_rows": 0,
+      "untrusted_active": 0,
+      "wait_unlock": 0
+    },
+    {
+      "day": 0,
+      "db_mib": 0.7858352661132812,
+      "node": "F2",
+      "relay_active": 0,
+      "relay_payload_mib": 0.0,
+      "relay_rows": 0,
+      "untrusted_active": 0,
+      "wait_unlock": 0
+    },
+    {
+      "day": 0,
+      "db_mib": 0.9862213134765625,
+      "node": "F3",
+      "relay_active": 0,
+      "relay_payload_mib": 0.0,
+      "relay_rows": 0,
+      "untrusted_active": 0,
+      "wait_unlock": 0
+    },
+    {
+      "day": 1,
+      "db_mib": 8.701683044433594,
+      "node": "C0",
+      "relay_active": 4,
+      "relay_payload_mib": 0.26696300506591797,
+      "relay_rows": 6,
+      "untrusted_active": 1,
+      "wait_unlock": 0
+    },
+    {
+      "day": 1,
+      "db_mib": 7.630195617675781,
+      "node": "C1",
+      "relay_active": 4,
+      "relay_payload_mib": 1.9986209869384766,
+      "relay_rows": 7,
+      "untrusted_active": 3,
+      "wait_unlock": 0
+    },
+    {
+      "day": 1,
+      "db_mib": 2.69146728515625,
+      "node": "F0",
+      "relay_active": 1,
+      "relay_payload_mib": 0.17051982879638672,
+      "relay_rows": 4,
+      "untrusted_active": 0,
+      "wait_unlock": 0
+    },
+    {
+      "day": 1,
+      "db_mib": 1.7838363647460938,
+      "node": "F1",
+      "relay_active": 3,
+      "relay_payload_mib": 0.22792816162109375,
+      "relay_rows": 3,
+      "untrusted_active": 0,
+      "wait_unlock": 0
+    },
+    {
+      "day": 1,
+      "db_mib": 1.4773635864257812,
+      "node": "F2",
+      "relay_active": 1,
+      "relay_payload_mib": 0.17051982879638672,
+      "relay_rows": 1,
+      "untrusted_active": 1,
+      "wait_unlock": 0
+    },
+    {
+      "day": 1,
+      "db_mib": 7.3449249267578125,
+      "node": "F3",
+      "relay_active": 5,
+      "relay_payload_mib": 0.45847034454345703,
+      "relay_rows": 7,
+      "untrusted_active": 0,
+      "wait_unlock": 0
+    },
+    {
+      "day": 2,
+      "db_mib": 8.701683044433594,
+      "node": "C0",
+      "relay_active": 6,
+      "relay_payload_mib": 0.45851993560791016,
+      "relay_rows": 24,
+      "untrusted_active": 0,
+      "wait_unlock": 0
+    },
+    {
+      "day": 2,
+      "db_mib": 7.630195617675781,
+      "node": "C1",
+      "relay_active": 8,
+      "relay_payload_mib": 0.6370716094970703,
+      "relay_rows": 19,
+      "untrusted_active": 6,
+      "wait_unlock": 1
+    },
+    {
+      "day": 2,
+      "db_mib": 5.375602722167969,
+      "node": "F0",
+      "relay_active": 2,
+      "relay_payload_mib": 0.1733684539794922,
+      "relay_rows": 8,
+      "untrusted_active": 0,
+      "wait_unlock": 1
+    },
+    {
+      "day": 2,
+      "db_mib": 3.0450897216796875,
+      "node": "F1",
+      "relay_active": 5,
+      "relay_payload_mib": 0.31151294708251953,
+      "relay_rows": 8,
+      "untrusted_active": 0,
+      "wait_unlock": 0
+    },
+    {
+      "day": 2,
+      "db_mib": 2.8289871215820312,
+      "node": "F2",
+      "relay_active": 2,
+      "relay_payload_mib": 0.45183372497558594,
+      "relay_rows": 3,
+      "untrusted_active": 1,
+      "wait_unlock": 0
+    },
+    {
+      "day": 2,
+      "db_mib": 8.618362426757812,
+      "node": "F3",
+      "relay_active": 6,
+      "relay_payload_mib": 0.2399425506591797,
+      "relay_rows": 14,
+      "untrusted_active": 0,
+      "wait_unlock": 0
+    },
+    {
+      "day": 3,
+      "db_mib": 8.701683044433594,
+      "node": "C0",
+      "relay_active": 11,
+      "relay_payload_mib": 0.5048274993896484,
+      "relay_rows": 39,
+      "untrusted_active": 0,
+      "wait_unlock": 0
+    },
+    {
+      "day": 3,
+      "db_mib": 8.309883117675781,
+      "node": "C1",
+      "relay_active": 10,
+      "relay_payload_mib": 0.9618330001831055,
+      "relay_rows": 40,
+      "untrusted_active": 7,
+      "wait_unlock": 0
+    },
+    {
+      "day": 3,
+      "db_mib": 7.043571472167969,
+      "node": "F0",
+      "relay_active": 6,
+      "relay_payload_mib": 0.7074508666992188,
+      "relay_rows": 14,
+      "untrusted_active": 1,
+      "wait_unlock": 0
+    },
+    {
+      "day": 3,
+      "db_mib": 5.5387725830078125,
+      "node": "F1",
+      "relay_active": 8,
+      "relay_payload_mib": 0.3625507354736328,
+      "relay_rows": 15,
+      "untrusted_active": 0,
+      "wait_unlock": 0
+    },
+    {
+      "day": 3,
+      "db_mib": 5.1369781494140625,
+      "node": "F2",
+      "relay_active": 3,
+      "relay_payload_mib": 0.1748809814453125,
+      "relay_rows": 6,
+      "untrusted_active": 2,
+      "wait_unlock": 0
+    },
+    {
+      "day": 3,
+      "db_mib": 8.618362426757812,
+      "node": "F3",
+      "relay_active": 6,
+      "relay_payload_mib": 0.43610191345214844,
+      "relay_rows": 19,
+      "untrusted_active": 0,
+      "wait_unlock": 1
+    },
+    {
+      "day": 4,
+      "db_mib": 8.936058044433594,
+      "node": "C0",
+      "relay_active": 9,
+      "relay_payload_mib": 0.8584537506103516,
+      "relay_rows": 47,
+      "untrusted_active": 2,
+      "wait_unlock": 0
+    },
+    {
+      "day": 4,
+      "db_mib": 8.309883117675781,
+      "node": "C1",
+      "relay_active": 10,
+      "relay_payload_mib": 0.8353080749511719,
+      "relay_rows": 48,
+      "untrusted_active": 6,
+      "wait_unlock": 1
+    },
+    {
+      "day": 4,
+      "db_mib": 7.043571472167969,
+      "node": "F0",
+      "relay_active": 5,
+      "relay_payload_mib": 0.3317270278930664,
+      "relay_rows": 15,
+      "untrusted_active": 2,
+      "wait_unlock": 1
+    },
+    {
+      "day": 4,
+      "db_mib": 5.5387725830078125,
+      "node": "F1",
+      "relay_active": 4,
+      "relay_payload_mib": 0.18702125549316406,
+      "relay_rows": 16,
+      "untrusted_active": 0,
+      "wait_unlock": 0
+    },
+    {
+      "day": 4,
+      "db_mib": 5.1369781494140625,
+      "node": "F2",
+      "relay_active": 2,
+      "relay_payload_mib": 0.004361152648925781,
+      "relay_rows": 5,
+      "untrusted_active": 1,
+      "wait_unlock": 0
+    },
+    {
+      "day": 4,
+      "db_mib": 8.618362426757812,
+      "node": "F3",
+      "relay_active": 4,
+      "relay_payload_mib": 0.0077342987060546875,
+      "relay_rows": 20,
+      "untrusted_active": 0,
+      "wait_unlock": 0
+    },
+    {
+      "day": 5,
+      "db_mib": 9.221214294433594,
+      "node": "C0",
+      "relay_active": 3,
+      "relay_payload_mib": 0.1848306655883789,
+      "relay_rows": 42,
+      "untrusted_active": 1,
+      "wait_unlock": 0
+    },
+    {
+      "day": 5,
+      "db_mib": 8.309883117675781,
+      "node": "C1",
+      "relay_active": 2,
+      "relay_payload_mib": 0.004361152648925781,
+      "relay_rows": 42,
+      "untrusted_active": 2,
+      "wait_unlock": 0
+    },
+    {
+      "day": 5,
+      "db_mib": 7.664665222167969,
+      "node": "F0",
+      "relay_active": 2,
+      "relay_payload_mib": 0.004361152648925781,
+      "relay_rows": 13,
+      "untrusted_active": 1,
+      "wait_unlock": 0
+    },
+    {
+      "day": 5,
+      "db_mib": 5.5387725830078125,
+      "node": "F1",
+      "relay_active": 3,
+      "relay_payload_mib": 0.1848306655883789,
+      "relay_rows": 15,
+      "untrusted_active": 0,
+      "wait_unlock": 0
+    },
+    {
+      "day": 5,
+      "db_mib": 5.1369781494140625,
+      "node": "F2",
+      "relay_active": 2,
+      "relay_payload_mib": 0.004361152648925781,
+      "relay_rows": 4,
+      "untrusted_active": 1,
+      "wait_unlock": 0
+    },
+    {
+      "day": 5,
+      "db_mib": 9.180862426757812,
+      "node": "F3",
+      "relay_active": 2,
+      "relay_payload_mib": 0.004361152648925781,
+      "relay_rows": 18,
+      "untrusted_active": 0,
+      "wait_unlock": 0
+    },
+    {
+      "day": 6,
+      "db_mib": 9.221214294433594,
+      "node": "C0",
+      "relay_active": 0,
+      "relay_payload_mib": 0.0,
+      "relay_rows": 33,
+      "untrusted_active": 0,
+      "wait_unlock": 0
+    },
+    {
+      "day": 6,
+      "db_mib": 8.309883117675781,
+      "node": "C1",
+      "relay_active": 0,
+      "relay_payload_mib": 0.0,
+      "relay_rows": 30,
+      "untrusted_active": 0,
+      "wait_unlock": 0
+    },
+    {
+      "day": 6,
+      "db_mib": 7.664665222167969,
+      "node": "F0",
+      "relay_active": 0,
+      "relay_payload_mib": 0.0,
+      "relay_rows": 9,
+      "untrusted_active": 0,
+      "wait_unlock": 0
+    },
+    {
+      "day": 6,
+      "db_mib": 5.5387725830078125,
+      "node": "F1",
+      "relay_active": 0,
+      "relay_payload_mib": 0.0,
+      "relay_rows": 9,
+      "untrusted_active": 0,
+      "wait_unlock": 0
+    },
+    {
+      "day": 6,
+      "db_mib": 5.1369781494140625,
+      "node": "F2",
+      "relay_active": 0,
+      "relay_payload_mib": 0.0,
+      "relay_rows": 1,
+      "untrusted_active": 0,
+      "wait_unlock": 0
+    },
+    {
+      "day": 6,
+      "db_mib": 9.180862426757812,
+      "node": "F3",
+      "relay_active": 0,
+      "relay_payload_mib": 0.0,
+      "relay_rows": 11,
+      "untrusted_active": 0,
+      "wait_unlock": 0
+    },
+    {
+      "day": 7,
+      "db_mib": 9.221214294433594,
+      "node": "C0",
+      "relay_active": 0,
+      "relay_payload_mib": 0.0,
+      "relay_rows": 26,
+      "untrusted_active": 0,
+      "wait_unlock": 0
+    },
+    {
+      "day": 7,
+      "db_mib": 8.309883117675781,
+      "node": "C1",
+      "relay_active": 0,
+      "relay_payload_mib": 0.0,
+      "relay_rows": 26,
+      "untrusted_active": 0,
+      "wait_unlock": 0
+    },
+    {
+      "day": 7,
+      "db_mib": 7.664665222167969,
+      "node": "F0",
+      "relay_active": 0,
+      "relay_payload_mib": 0.0,
+      "relay_rows": 8,
+      "untrusted_active": 0,
+      "wait_unlock": 0
+    },
+    {
+      "day": 7,
+      "db_mib": 5.5387725830078125,
+      "node": "F1",
+      "relay_active": 0,
+      "relay_payload_mib": 0.0,
+      "relay_rows": 8,
+      "untrusted_active": 0,
+      "wait_unlock": 0
+    },
+    {
+      "day": 7,
+      "db_mib": 5.2580718994140625,
+      "node": "F2",
+      "relay_active": 0,
+      "relay_payload_mib": 0.0,
+      "relay_rows": 1,
+      "untrusted_active": 0,
+      "wait_unlock": 0
+    },
+    {
+      "day": 7,
+      "db_mib": 9.180862426757812,
+      "node": "F3",
+      "relay_active": 0,
+      "relay_payload_mib": 0.0,
+      "relay_rows": 10,
+      "untrusted_active": 0,
+      "wait_unlock": 0
+    },
+    {
+      "day": 8,
+      "db_mib": 9.221214294433594,
+      "node": "C0",
+      "relay_active": 0,
+      "relay_payload_mib": 0.0,
+      "relay_rows": 25,
+      "untrusted_active": 0,
+      "wait_unlock": 0
+    },
+    {
+      "day": 8,
+      "db_mib": 8.309883117675781,
+      "node": "C1",
+      "relay_active": 0,
+      "relay_payload_mib": 0.0,
+      "relay_rows": 26,
+      "untrusted_active": 0,
+      "wait_unlock": 0
+    },
+    {
+      "day": 8,
+      "db_mib": 7.664665222167969,
+      "node": "F0",
+      "relay_active": 0,
+      "relay_payload_mib": 0.0,
+      "relay_rows": 6,
+      "untrusted_active": 0,
+      "wait_unlock": 0
+    },
+    {
+      "day": 8,
+      "db_mib": 5.6364288330078125,
+      "node": "F1",
+      "relay_active": 0,
+      "relay_payload_mib": 0.0,
+      "relay_rows": 8,
+      "untrusted_active": 0,
+      "wait_unlock": 0
+    },
+    {
+      "day": 8,
+      "db_mib": 5.2580718994140625,
+      "node": "F2",
+      "relay_active": 0,
+      "relay_payload_mib": 0.0,
+      "relay_rows": 1,
+      "untrusted_active": 0,
+      "wait_unlock": 0
+    },
+    {
+      "day": 8,
+      "db_mib": 9.180862426757812,
+      "node": "F3",
+      "relay_active": 0,
+      "relay_payload_mib": 0.0,
+      "relay_rows": 10,
+      "untrusted_active": 0,
+      "wait_unlock": 0
+    },
+    {
+      "day": 9,
+      "db_mib": 9.221214294433594,
+      "node": "C0",
+      "relay_active": 0,
+      "relay_payload_mib": 0.0,
+      "relay_rows": 16,
+      "untrusted_active": 0,
+      "wait_unlock": 0
+    },
+    {
+      "day": 9,
+      "db_mib": 8.309883117675781,
+      "node": "C1",
+      "relay_active": 0,
+      "relay_payload_mib": 0.0,
+      "relay_rows": 16,
+      "untrusted_active": 0,
+      "wait_unlock": 0
+    },
+    {
+      "day": 9,
+      "db_mib": 7.664665222167969,
+      "node": "F0",
+      "relay_active": 0,
+      "relay_payload_mib": 0.0,
+      "relay_rows": 6,
+      "untrusted_active": 0,
+      "wait_unlock": 0
+    },
+    {
+      "day": 9,
+      "db_mib": 5.6364288330078125,
+      "node": "F1",
+      "relay_active": 0,
+      "relay_payload_mib": 0.0,
+      "relay_rows": 6,
+      "untrusted_active": 0,
+      "wait_unlock": 0
+    },
+    {
+      "day": 9,
+      "db_mib": 5.2580718994140625,
+      "node": "F2",
+      "relay_active": 0,
+      "relay_payload_mib": 0.0,
+      "relay_rows": 1,
+      "untrusted_active": 0,
+      "wait_unlock": 0
+    },
+    {
+      "day": 9,
+      "db_mib": 9.180862426757812,
+      "node": "F3",
+      "relay_active": 0,
+      "relay_payload_mib": 0.0,
+      "relay_rows": 4,
+      "untrusted_active": 0,
+      "wait_unlock": 0
+    },
+    {
+      "day": 10,
+      "db_mib": 9.221214294433594,
+      "node": "C0",
+      "relay_active": 0,
+      "relay_payload_mib": 0.0,
+      "relay_rows": 8,
+      "untrusted_active": 0,
+      "wait_unlock": 0
+    },
+    {
+      "day": 10,
+      "db_mib": 8.309883117675781,
+      "node": "C1",
+      "relay_active": 0,
+      "relay_payload_mib": 0.0,
+      "relay_rows": 8,
+      "untrusted_active": 0,
+      "wait_unlock": 0
+    },
+    {
+      "day": 10,
+      "db_mib": 7.664665222167969,
+      "node": "F0",
+      "relay_active": 0,
+      "relay_payload_mib": 0.0,
+      "relay_rows": 3,
+      "untrusted_active": 0,
+      "wait_unlock": 0
+    },
+    {
+      "day": 10,
+      "db_mib": 5.6364288330078125,
+      "node": "F1",
+      "relay_active": 0,
+      "relay_payload_mib": 0.0,
+      "relay_rows": 4,
+      "untrusted_active": 0,
+      "wait_unlock": 0
+    },
+    {
+      "day": 10,
+      "db_mib": 5.2580718994140625,
+      "node": "F2",
+      "relay_active": 0,
+      "relay_payload_mib": 0.0,
+      "relay_rows": 0,
+      "untrusted_active": 0,
+      "wait_unlock": 0
+    },
+    {
+      "day": 10,
+      "db_mib": 9.180862426757812,
+      "node": "F3",
+      "relay_active": 0,
+      "relay_payload_mib": 0.0,
+      "relay_rows": 3,
+      "untrusted_active": 0,
+      "wait_unlock": 0
+    },
+    {
+      "day": 11,
+      "db_mib": 9.221214294433594,
+      "node": "C0",
+      "relay_active": 0,
+      "relay_payload_mib": 0.0,
+      "relay_rows": 0,
+      "untrusted_active": 0,
+      "wait_unlock": 0
+    },
+    {
+      "day": 11,
+      "db_mib": 8.309883117675781,
+      "node": "C1",
+      "relay_active": 0,
+      "relay_payload_mib": 0.0,
+      "relay_rows": 0,
+      "untrusted_active": 0,
+      "wait_unlock": 0
+    },
+    {
+      "day": 11,
+      "db_mib": 7.664665222167969,
+      "node": "F0",
+      "relay_active": 0,
+      "relay_payload_mib": 0.0,
+      "relay_rows": 0,
+      "untrusted_active": 0,
+      "wait_unlock": 0
+    },
+    {
+      "day": 11,
+      "db_mib": 5.6364288330078125,
+      "node": "F1",
+      "relay_active": 0,
+      "relay_payload_mib": 0.0,
+      "relay_rows": 0,
+      "untrusted_active": 0,
+      "wait_unlock": 0
+    },
+    {
+      "day": 11,
+      "db_mib": 5.2580718994140625,
+      "node": "F2",
+      "relay_active": 0,
+      "relay_payload_mib": 0.0,
+      "relay_rows": 0,
+      "untrusted_active": 0,
+      "wait_unlock": 0
+    },
+    {
+      "day": 11,
+      "db_mib": 9.180862426757812,
+      "node": "F3",
+      "relay_active": 0,
+      "relay_payload_mib": 0.0,
+      "relay_rows": 0,
+      "untrusted_active": 0,
+      "wait_unlock": 0
+    }
+  ],
+  "delivery": {
+    "burst": {
+      "ack_eligible_mails": 0,
+      "ack_p95_h": null,
+      "ack_ratio": 1.0,
+      "acked_mails": 0,
+      "delivered_in_time": 0,
+      "delivered_late": 0,
+      "delivered_mails": 0,
+      "mails": 0,
+      "max_h": null,
+      "p50_h": null,
+      "p95_h": null,
+      "p99_h": null,
+      "ratio": 1.0,
+      "recipient_slots": 0,
+      "undelivered": 0
+    },
+    "by_ttl": {
+      "3": {
+        "ack_eligible_mails": 19,
+        "ack_p95_h": 49.44222222222222,
+        "ack_ratio": 1.0,
+        "acked_mails": 19,
+        "delivered_in_time": 19,
+        "delivered_late": 0,
+        "delivered_mails": 19,
+        "mails": 19,
+        "max_h": 44.685833333333335,
+        "p50_h": 12.492777777777778,
+        "p95_h": 29.163055555555555,
+        "p99_h": 44.685833333333335,
+        "ratio": 1.0,
+        "recipient_slots": 19,
+        "undelivered": 0
+      },
+      "7": {
+        "ack_eligible_mails": 26,
+        "ack_p95_h": 57.84388888888889,
+        "ack_ratio": 1.0,
+        "acked_mails": 26,
+        "delivered_in_time": 29,
+        "delivered_late": 0,
+        "delivered_mails": 26,
+        "mails": 26,
+        "max_h": 57.49,
+        "p50_h": 13.705833333333333,
+        "p95_h": 35.32944444444445,
+        "p99_h": 57.49,
+        "ratio": 1.0,
+        "recipient_slots": 29,
+        "undelivered": 0
+      }
+    },
+    "clock_skewed": {
+      "ack_eligible_mails": 0,
+      "ack_p95_h": null,
+      "ack_ratio": 1.0,
+      "acked_mails": 0,
+      "delivered_in_time": 0,
+      "delivered_late": 0,
+      "delivered_mails": 0,
+      "mails": 0,
+      "max_h": null,
+      "p50_h": null,
+      "p95_h": null,
+      "p99_h": null,
+      "ratio": 1.0,
+      "recipient_slots": 0,
+      "undelivered": 0
+    },
+    "cross": {
+      "ack_eligible_mails": 16,
+      "ack_p95_h": 57.84388888888889,
+      "ack_ratio": 1.0,
+      "acked_mails": 16,
+      "delivered_in_time": 19,
+      "delivered_late": 0,
+      "delivered_mails": 16,
+      "mails": 16,
+      "max_h": 57.49,
+      "p50_h": 21.503333333333334,
+      "p95_h": 35.32944444444445,
+      "p99_h": 57.49,
+      "ratio": 1.0,
+      "recipient_slots": 19,
+      "undelivered": 0
+    },
+    "in_fault": {
+      "ack_eligible_mails": 45,
+      "ack_p95_h": 52.1725,
+      "ack_ratio": 1.0,
+      "acked_mails": 45,
+      "delivered_in_time": 48,
+      "delivered_late": 0,
+      "delivered_mails": 45,
+      "mails": 45,
+      "max_h": 57.49,
+      "p50_h": 13.265833333333333,
+      "p95_h": 35.32944444444445,
+      "p99_h": 57.49,
+      "ratio": 1.0,
+      "recipient_slots": 48,
+      "undelivered": 0
+    },
+    "intra": {
+      "ack_eligible_mails": 29,
+      "ack_p95_h": 45.992222222222225,
+      "ack_ratio": 1.0,
+      "acked_mails": 29,
+      "delivered_in_time": 29,
+      "delivered_late": 0,
+      "delivered_mails": 29,
+      "mails": 29,
+      "max_h": 44.685833333333335,
+      "p50_h": 9.873055555555556,
+      "p95_h": 26.823888888888888,
+      "p99_h": 44.685833333333335,
+      "ratio": 1.0,
+      "recipient_slots": 29,
+      "undelivered": 0
+    },
+    "urgent": {
+      "ack_eligible_mails": 2,
+      "ack_p95_h": 5.456666666666667,
+      "ack_ratio": 1.0,
+      "acked_mails": 2,
+      "delivered_in_time": 2,
+      "delivered_late": 0,
+      "delivered_mails": 2,
+      "mails": 2,
+      "max_h": 2.7975,
+      "p50_h": 2.7975,
+      "p95_h": 2.7975,
+      "p99_h": 2.7975,
+      "ratio": 1.0,
+      "recipient_slots": 2,
+      "undelivered": 0
+    }
+  },
+  "memory": {
+    "baseline_rss": 69480448,
+    "drive_payload_bytes": 1049515,
+    "est_core_2g_peak": 12624372324,
+    "est_firefly_512_peak": 3208203417,
+    "node": "C1",
+    "per_payload_ratio": 5.8463271129998144,
+    "relay_payload_bytes": 1008555,
+    "reread_rss": 75616256,
+    "write_rss": 74575872
+  },
+  "missed_mails": [],
+  "profile": "smoke",
+  "public_coverage": 1.0,
+  "realfs": true,
+  "rejections_core": {
+    "信封校验": 110
+  },
+  "rejections_firefly": {
+    "信封校验": 68
+  },
+  "seed": 20270101,
+  "timeline": [
+    {
+      "at": "D00 21:47",
+      "event": "断电注入 BeforeCommit @ F0a / F0：killed=true gen 6→6 read_only=false"
+    },
+    {
+      "at": "D01 07:12",
+      "event": "丢盘：B01-1 在途丢失（盘上 CARRY 4 封）"
+    },
+    {
+      "at": "D01 12:07",
+      "event": "断电注入 Random @ B01-2 / C1：killed=true gen 7→8 read_only=false"
+    },
+    {
+      "at": "D01 13:00",
+      "event": "探针 P-LOCK：✅ PASS"
+    },
+    {
+      "at": "D01 13:00",
+      "event": "探针 P-ROLLBACK-1：🟠 已知缺陷"
+    },
+    {
+      "at": "D01 13:00",
+      "event": "探针 P-ROLLBACK-2：✅ PASS"
+    },
+    {
+      "at": "D01 13:00",
+      "event": "探针 P-EVIDENCE-COLD：🟠 已知缺陷"
+    },
+    {
+      "at": "D01 13:00",
+      "event": "探针 P-PUB-EVIDENCE：ℹ️ INFO"
+    },
+    {
+      "at": "D01 13:00",
+      "event": "探针 P-DISK-OSC：🟠 已知缺陷"
+    },
+    {
+      "at": "D02 03:12",
+      "event": "启用替换盘 B01-1#2"
+    },
+    {
+      "at": "D02 08:02",
+      "event": "断电注入 BeforeCommit @ F2a / F2：killed=true gen 13→13 read_only=false"
+    },
+    {
+      "at": "D02 09:36",
+      "event": "丢盘：F0a 在途丢失（盘上 CARRY 2 封）"
+    },
+    {
+      "at": "D02 17:13",
+      "event": "断电注入 Random @ F2b / F2：killed=true gen 16→16 read_only=false"
+    },
+    {
+      "at": "D02 19:36",
+      "event": "启用替换盘 F0a#2"
+    },
+    {
+      "at": "D02 22:00",
+      "event": "探针 P-MEM：ℹ️ INFO"
+    }
+  ],
+  "violation_counts": {},
+  "violations": [],
+  "wall_s": 170.481773534
+}

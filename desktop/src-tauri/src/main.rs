@@ -327,12 +327,12 @@ async fn usb_receive(
             emit_usb_progress(&window, 45, "单批索引较大，等待继续同步剩余批次…");
             return Ok("请继续同步剩余批次".into());
         }
-        emit_usb_progress(&window, 50, "校验并加载 U 盘邮件载荷…");
-        let found = firefly_mail::media::recover(path).map_err(|e| e.to_string())?;
+        emit_usb_progress(&window, 50, "流式校验 U 盘邮件索引与载荷…");
+        let found = firefly_mail::media::recover_index(path).map_err(|e| e.to_string())?;
         emit_usb_progress(&window, 55, "执行准入检查并写入节点中转池…");
         let core = node.node_role().map_err(|e| e.to_string())? == "CORE_NODE";
         let report = node
-            .scan_import(path, &found, core, now)
+            .scan_import_index(path, &found, core, now)
             .map_err(|e| e.to_string())?;
         emit_usb_progress(&window, 78, "解密本账号新邮件并生成回执…");
         let count = match node.process_unlocked(session, now) {

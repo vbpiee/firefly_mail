@@ -1,4 +1,4 @@
-# Firefly Mail · 萤火之光 (`v1.0.1`)
+# Firefly Mail · 萤火之光 (`v1.0.2`)
 
 > **Languages & Guides**: [中文 README](README.md) · **English README** · [用户使用手册（中文）](USER_GUIDE.md)
 

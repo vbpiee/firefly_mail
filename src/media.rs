@@ -404,6 +404,29 @@ pub struct RecoveredMeta {
     pub config_bytes: Vec<u8>,
     pub read_only: bool,
 }
+#[derive(Debug, Clone)]
+pub struct RecoveredIndex {
+    pub commit: Commit,
+    pub config: UsbConfig,
+    pub config_bytes: Vec<u8>,
+    pub users: Vec<Value>,
+    pub index: Vec<Value>,
+    pub receipts: Vec<Value>,
+    pub payload_lens: BTreeMap<String, u64>,
+    pub gen_dir: PathBuf,
+    pub read_only: bool,
+}
+pub struct SnapshotMeta<'a> {
+    pub users: &'a [Value],
+    pub index: &'a [Value],
+    pub receipts: &'a [Value],
+    pub payload_lens: &'a BTreeMap<String, u64>,
+}
+pub enum PayloadData<'a> {
+    Borrowed(&'a [u8]),
+    Owned(Vec<u8>),
+    CopyFile(PathBuf),
+}
 pub struct PreviousMeta<'a> {
     pub commit: &'a Commit,
     pub config: &'a UsbConfig,
@@ -453,6 +476,82 @@ fn payload_path(base: &Path, id: &str) -> Result<PathBuf> {
     let d = d.join(&id[..2]);
     directory(&d)?;
     Ok(d.join(format!("{id}.ffm")))
+}
+/// Locate an existing verified payload file inside a generation directory without reading it into RAM.
+pub fn payload_file_path(gen_dir: &Path, id: &str) -> Result<PathBuf> {
+    let p = payload_path(gen_dir, id)?;
+    regular(&p)?;
+    Ok(p)
+}
+/// Read and verify one single payload file on demand (at most 20 MiB).
+pub fn read_payload_from_gen(
+    gen_dir: &Path,
+    id: &str,
+    expected_size: u64,
+    expected_hash: &str,
+) -> Result<Vec<u8>> {
+    let p = payload_path(gen_dir, id)?;
+    let bytes = read_limited(&p, 20 * CHUNK as u64)?;
+    if bytes.len() as u64 != expected_size || hash(&bytes) != expected_hash {
+        return Err(bad("payload mismatch"));
+    }
+    Ok(bytes)
+}
+fn copy_and_verify_payload_file(
+    src: &Path,
+    dst: &Path,
+    expected_size: u64,
+    expected_hash: &str,
+) -> Result<()> {
+    regular(src)?;
+    let mut input = File::open(src)?;
+    let meta_len = input.metadata()?.len();
+    if meta_len > 20 * CHUNK as u64 || meta_len != expected_size {
+        return Err(bad("payload mismatch"));
+    }
+    let mut output = OpenOptions::new().write(true).create_new(true).open(dst)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut written: u64 = 0;
+    loop {
+        let n = input.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        written = written.checked_add(n as u64).ok_or(bad("payload total"))?;
+        if written > 20 * CHUNK as u64 {
+            return Err(bad("file exceeds limit"));
+        }
+        hasher.update(&buf[..n]);
+        output.write_all(&buf[..n])?;
+    }
+    if written != expected_size || hex::encode(hasher.finalize()) != expected_hash {
+        return Err(bad("payload mismatch"));
+    }
+    output.sync_all()?;
+    Ok(())
+}
+fn check_index_meta(v: &Value, payload_lens: &BTreeMap<String, u64>) -> Result<()> {
+    let role = v.get("role").and_then(Value::as_str).ok_or(bad("role"))?;
+    let h = v.get("header").ok_or(bad("header"))?;
+    if v.as_object().map(|o| o.len()) != Some(2) || !matches!(role, "CARRY" | "EVIDENCE") {
+        return Err(bad("index row"));
+    }
+    let id = line_key(v, "index")?;
+    if role == "CARRY" {
+        let Some(&len) = payload_lens.get(&id) else {
+            return Err(bad("missing payload"));
+        };
+        let expected_size = h.get("payload_size").and_then(Value::as_u64);
+        let expected_hash = h.get("payload_hash").and_then(Value::as_str);
+        if expected_size != Some(len)
+            || len > 20 * CHUNK as u64
+            || !expected_hash.is_some_and(fp)
+        {
+            return Err(bad("payload mismatch"));
+        }
+    }
+    Ok(())
 }
 fn check_index(v: &Value, payloads: &BTreeMap<String, Vec<u8>>) -> Result<()> {
     let role = v.get("role").and_then(Value::as_str).ok_or(bad("role"))?;
@@ -649,6 +748,53 @@ fn verify_generation_streaming(root: &Path, c: &Commit) -> Result<()> {
     }
     Ok(())
 }
+fn load_index(root: &Path, c: &Commit) -> Result<RecoveredIndex> {
+    let (dir, config, cb, users, index, receipts) = load_verified_streams(root, c)?;
+    let max_payload_bytes = max_snapshot_payload_bytes(&config.usb_type);
+    let mut payload_lens = BTreeMap::new();
+    let mut total_payload: u64 = 0;
+    for row in &index {
+        let role = row.get("role").and_then(Value::as_str).ok_or(bad("role"))?;
+        let h = row.get("header").ok_or(bad("header"))?;
+        if row.as_object().map(|o| o.len()) != Some(2) || !matches!(role, "CARRY" | "EVIDENCE") {
+            return Err(bad("index row"));
+        }
+        let id = line_key(row, "index")?;
+        if role == "CARRY" {
+            let expected_size = h
+                .get("payload_size")
+                .and_then(Value::as_u64)
+                .ok_or(bad("payload mismatch"))?;
+            let expected_hash = h
+                .get("payload_hash")
+                .and_then(Value::as_str)
+                .ok_or(bad("payload mismatch"))?;
+            let len = verify_payload_file_streaming(
+                &payload_path(&dir, &id)?,
+                expected_size,
+                expected_hash,
+            )?;
+            total_payload = total_payload
+                .checked_add(len)
+                .ok_or(bad("payload total"))?;
+            if total_payload > max_payload_bytes {
+                return Err(bad("snapshot exceeds implementation limit"));
+            }
+            payload_lens.insert(id, len);
+        }
+    }
+    Ok(RecoveredIndex {
+        commit: c.clone(),
+        config,
+        config_bytes: cb,
+        users,
+        index,
+        receipts,
+        payload_lens,
+        gen_dir: dir,
+        read_only: false,
+    })
+}
 fn load(root: &Path, c: &Commit) -> Result<Recovered> {
     let (dir, config, cb, users, index, receipts) = load_verified_streams(root, c)?;
     let max_payload_bytes = max_snapshot_payload_bytes(&config.usb_type);
@@ -707,6 +853,10 @@ fn recover_with<T>(
 /// Verify commit/config/metadata headers without loading payload files into RAM.
 pub fn recover_meta(root: &Path) -> Result<RecoveredMeta> {
     recover_with(root, load_meta, |r| r.read_only = true)
+}
+/// Verify commit/config/metadata and streaming-verify every payload file's SHA-256 without loading payloads into RAM.
+pub fn recover_index(root: &Path) -> Result<RecoveredIndex> {
+    recover_with(root, load_index, |r| r.read_only = true)
 }
 /// Verify the current record; if invalid, use only a fully verified previous record, read-only.
 pub fn recover(root: &Path) -> Result<Recovered> {
@@ -783,11 +933,11 @@ pub fn is_invalid_timestamp_receipt(r: &crate::protocol::Receipt, now: u64) -> b
         > now.saturating_add(crate::protocol::MAX_FUTURE_SKEW_SECS + crate::protocol::MAX_MAIL_LIFETIME_SECS)
 }
 
-fn has_receipt_quorum(
+fn has_receipt_quorum_indexed(
     id: &str,
     header: &crate::protocol::Header,
     identities: &BTreeMap<String, crate::protocol::PublicIdentity>,
-    receipts: &[Value],
+    receipts_by_pair: &std::collections::HashMap<(String, String), Vec<crate::protocol::Receipt>>,
 ) -> bool {
     if header.recipient_type != "DIRECT" || header.recipient_fps.is_empty() {
         return false;
@@ -795,20 +945,26 @@ fn has_receipt_quorum(
     let Some(sender) = identities.get(&header.sender_fp) else {
         return false;
     };
+    if crate::protocol::verify_header(header, sender).is_err() {
+        return false;
+    }
+    let Ok(h_hash) = crate::protocol::header_hash(header) else {
+        return false;
+    };
     for recipient in &header.recipient_fps {
         let Some(receiver) = identities.get(recipient) else {
             return false;
         };
-        let valid = receipts.iter().any(|r| {
-            serde_json::from_value::<crate::protocol::Receipt>(r.clone())
-                .ok()
-                .is_some_and(|receipt| {
-                    receipt.target_mail_id == id
-                        && receipt.receiver_fp == *recipient
-                        && crate::protocol::verify_receipt(&receipt, header, sender, receiver)
-                            .is_ok()
+        let valid = receipts_by_pair
+            .get(&(id.to_owned(), recipient.clone()))
+            .is_some_and(|list| {
+                list.iter().any(|receipt| {
+                    crate::protocol::verify_receipt_for_verified_header(
+                        receipt, header, &h_hash, receiver,
+                    )
+                    .is_ok()
                 })
-        });
+            });
         if !valid {
             return false;
         }
@@ -817,30 +973,31 @@ fn has_receipt_quorum(
 }
 
 /// A carried payload may be removed only after checking every recipient's signed receipt,
-/// or when evicting under an explicit snapshot payload capacity budget (keeping header/receipts).
+/// or when evicting under an explicit snapshot payload capacity budget (keeping header/receipts;
+/// PUBLIC entries may be dropped cleanly when capacity-evicted because they carry no receipts).
 /// Expired/invalid-timestamp entries may only be pruned when `prune_before_now` is trusted.
 #[allow(clippy::too_many_arguments)]
-fn validate_retention_with_lens(
+fn validate_retention_streaming(
     old_users: &[Value],
     old_index: &[Value],
     old_receipts: &[Value],
     old_payload_lens: &BTreeMap<String, u64>,
-    new: &Snapshot,
+    new: &SnapshotMeta<'_>,
     prune_before_now: Option<u64>,
     payload_budget: Option<u64>,
 ) -> Result<()> {
     let mut new_carry_bytes: u64 = 0;
-    for v in &new.index {
+    for v in new.index {
         if v.get("role").and_then(Value::as_str) == Some("CARRY") {
             let id = line_key(v, "index")?;
-            if let Some(p) = new.payloads.get(&id) {
-                new_carry_bytes = new_carry_bytes.saturating_add(p.len() as u64);
+            if let Some(&len) = new.payload_lens.get(&id) {
+                new_carry_bytes = new_carry_bytes.saturating_add(len);
             }
         }
     }
     let mut live_fps = std::collections::BTreeSet::new();
     if prune_before_now.is_some() {
-        for v in &new.index {
+        for v in new.index {
             if let Some(h_val) = v.get("header") {
                 if let Ok(h) = serde_json::from_value::<crate::protocol::Header>(h_val.clone()) {
                     live_fps.insert(h.sender_fp);
@@ -848,15 +1005,15 @@ fn validate_retention_with_lens(
                 }
             }
         }
-        for r in &new.receipts {
+        for r in new.receipts {
             if let Ok(receipt) = serde_json::from_value::<crate::protocol::Receipt>(r.clone()) {
                 live_fps.insert(receipt.receiver_fp);
             }
         }
     }
     for (name, prior, next) in [
-        ("users", old_users, &new.users),
-        ("receipts", old_receipts, &new.receipts),
+        ("users", old_users, new.users),
+        ("receipts", old_receipts, new.receipts),
     ] {
         let map: BTreeMap<_, _> = next
             .iter()
@@ -895,30 +1052,36 @@ fn validate_retention_with_lens(
             }
         }
     }
-    let identities: BTreeMap<String, crate::protocol::PublicIdentity> = new
-        .users
-        .iter()
-        .map(|v| {
-            let x: crate::protocol::PublicIdentity =
-                serde_json::from_value(v.clone()).map_err(|_| bad("identity"))?;
-            Ok((x.pk_fp.clone(), x))
-        })
-        .collect::<Result<_>>()?;
     let index: BTreeMap<_, _> = new
         .index
         .iter()
         .map(|v| Ok((line_key(v, "index")?, v)))
         .collect::<Result<_>>()?;
+    let mut identities_cache: Option<BTreeMap<String, crate::protocol::PublicIdentity>> = None;
+    let mut receipts_cache: Option<
+        std::collections::HashMap<(String, String), Vec<crate::protocol::Receipt>>,
+    > = None;
     for v in old_index {
         let id = line_key(v, "index")?;
         let Some(after) = index.get(&id) else {
-            if let Some(now) = prune_before_now {
-                if let Some(h_val) = v.get("header") {
-                    if let Ok(header) =
-                        serde_json::from_value::<crate::protocol::Header>(h_val.clone())
-                    {
+            if let Some(h_val) = v.get("header") {
+                if let Ok(header) =
+                    serde_json::from_value::<crate::protocol::Header>(h_val.clone())
+                {
+                    if let Some(now) = prune_before_now {
                         if is_expired(header.expires_at, now)
                             || is_invalid_timestamp_header(&header, now)
+                        {
+                            continue;
+                        }
+                    }
+                    if header.recipient_type == "PUBLIC" {
+                        let dropped_len = old_payload_lens.get(&id).copied().unwrap_or(0);
+                        let capacity_evicted = payload_budget.is_some_and(|budget| {
+                            dropped_len > 0 && new_carry_bytes.saturating_add(dropped_len) > budget
+                        });
+                        if capacity_evicted
+                            || v.get("role").and_then(Value::as_str) == Some("EVIDENCE")
                         {
                             continue;
                         }
@@ -947,12 +1110,46 @@ fn validate_retention_with_lens(
         let capacity_evicted = payload_budget.is_some_and(|budget| {
             dropped_len > 0 && new_carry_bytes.saturating_add(dropped_len) > budget
         });
-        if !capacity_evicted && !has_receipt_quorum(&id, &header, &identities, &new.receipts) {
-            return Err(bad("receipt quorum incomplete"));
+        if !capacity_evicted {
+            let identities = match identities_cache.as_ref() {
+                Some(m) => m,
+                None => {
+                    let parsed: BTreeMap<String, crate::protocol::PublicIdentity> = new
+                        .users
+                        .iter()
+                        .map(|u| {
+                            let x: crate::protocol::PublicIdentity =
+                                serde_json::from_value(u.clone()).map_err(|_| bad("identity"))?;
+                            Ok((x.pk_fp.clone(), x))
+                        })
+                        .collect::<Result<_>>()?;
+                    identities_cache = Some(parsed);
+                    identities_cache.as_ref().unwrap()
+                }
+            };
+            let receipts_by_pair = receipts_cache.get_or_insert_with(|| {
+                let mut map: std::collections::HashMap<
+                    (String, String),
+                    Vec<crate::protocol::Receipt>,
+                > = std::collections::HashMap::new();
+                for r in new.receipts {
+                    if let Ok(receipt) =
+                        serde_json::from_value::<crate::protocol::Receipt>(r.clone())
+                    {
+                        map.entry((receipt.target_mail_id.clone(), receipt.receiver_fp.clone()))
+                            .or_default()
+                            .push(receipt);
+                    }
+                }
+                map
+            });
+            if !has_receipt_quorum_indexed(&id, &header, identities, receipts_by_pair) {
+                return Err(bad("receipt quorum incomplete"));
+            }
         }
     }
-    for v in &new.index {
-        check_index(v, &new.payloads)?;
+    for v in new.index {
+        check_index_meta(v, new.payload_lens)?;
     }
     Ok(())
 }
@@ -969,15 +1166,29 @@ fn validate_retention(
         .iter()
         .map(|(id, p)| (id.clone(), p.len() as u64))
         .collect();
-    validate_retention_with_lens(
+    let new_lens: BTreeMap<String, u64> = new
+        .payloads
+        .iter()
+        .map(|(id, p)| (id.clone(), p.len() as u64))
+        .collect();
+    validate_retention_streaming(
         &old.users,
         &old.index,
         &old.receipts,
         &old_lens,
-        new,
+        &SnapshotMeta {
+            users: &new.users,
+            index: &new.index,
+            receipts: &new.receipts,
+            payload_lens: &new_lens,
+        },
         prune_before_now,
         payload_budget,
-    )
+    )?;
+    for v in &new.index {
+        check_index(v, &new.payloads)?;
+    }
+    Ok(())
 }
 
 /// Known configuration revision and digest must be persisted by the caller per usb_uuid.
@@ -1075,6 +1286,26 @@ pub fn publish_with_options<F: Fn() -> bool>(
     )
 }
 
+fn cleanup_orphans(root: &Path) {
+    if let Ok(entries) = fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(s) = name.to_str() else { continue };
+            if !s.starts_with(".orphan-") {
+                continue;
+            }
+            let p = entry.path();
+            if let Ok(meta) = fs::symlink_metadata(&p) {
+                if meta.file_type().is_dir() {
+                    let _ = fs::remove_dir_all(&p);
+                } else if meta.file_type().is_file() {
+                    let _ = fs::remove_file(&p);
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn publish_with_previous_meta<F: Fn() -> bool>(
     root: &Path,
@@ -1086,6 +1317,52 @@ pub fn publish_with_previous_meta<F: Fn() -> bool>(
     prune_before_now: Option<u64>,
     payload_budget: Option<u64>,
 ) -> Result<Commit> {
+    let new_lens: BTreeMap<String, u64> = snapshot
+        .payloads
+        .iter()
+        .map(|(id, p)| (id.clone(), p.len() as u64))
+        .collect();
+    let meta = SnapshotMeta {
+        users: &snapshot.users,
+        index: &snapshot.index,
+        receipts: &snapshot.receipts,
+        payload_lens: &new_lens,
+    };
+    publish_streaming(
+        root,
+        previous,
+        initial_or_owner_config,
+        &meta,
+        |id| {
+            snapshot
+                .payloads
+                .get(id)
+                .map(|b| PayloadData::Borrowed(b.as_slice()))
+                .ok_or_else(|| bad("missing payload"))
+        },
+        fully_scanned,
+        owner_unlocked,
+        prune_before_now,
+        payload_budget,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn publish_streaming<'p, F, P>(
+    root: &Path,
+    previous: Option<PreviousMeta<'_>>,
+    initial_or_owner_config: Option<&[u8]>,
+    snapshot: &SnapshotMeta<'_>,
+    mut provide_payload: P,
+    fully_scanned: bool,
+    owner_unlocked: F,
+    prune_before_now: Option<u64>,
+    payload_budget: Option<u64>,
+) -> Result<Commit>
+where
+    F: Fn() -> bool,
+    P: FnMut(&str) -> Result<PayloadData<'p>>,
+{
     directory(root)?;
     let lock_path = root.join(".firefly.lock");
     if let Ok(meta) = fs::symlink_metadata(&lock_path) {
@@ -1099,31 +1376,6 @@ pub fn publish_with_previous_meta<F: Fn() -> bool>(
         .write(true)
         .open(lock_path)?;
     lock.try_lock_exclusive()?;
-    let mut required = (CHUNK as u64) * 2;
-    for (name, values) in [
-        ("users", &snapshot.users),
-        ("index", &snapshot.index),
-        ("receipts", &snapshot.receipts),
-    ] {
-        required = required
-            .checked_add(rows(values, name)?.len() as u64)
-            .ok_or(MediaError::Space)?;
-    }
-    for row in &snapshot.index {
-        if row.get("role").and_then(Value::as_str) == Some("CARRY") {
-            let id = line_key(row, "index")?;
-            let p = snapshot.payloads.get(&id).ok_or(bad("missing payload"))?;
-            if p.len() > 20 * CHUNK {
-                return Err(bad("payload size"));
-            }
-            required = required
-                .checked_add(p.len() as u64)
-                .ok_or(MediaError::Space)?;
-        }
-    }
-    if fs2::available_space(root)? < required {
-        return Err(MediaError::Space);
-    }
     if !fully_scanned {
         return Err(MediaError::Incomplete);
     }
@@ -1150,7 +1402,7 @@ pub fn publish_with_previous_meta<F: Fn() -> bool>(
         {
             return Err(bad("owner authorization"));
         }
-        validate_retention_with_lens(
+        validate_retention_streaming(
             p.users,
             p.index,
             p.receipts,
@@ -1159,6 +1411,42 @@ pub fn publish_with_previous_meta<F: Fn() -> bool>(
             prune_before_now,
             payload_budget,
         )?;
+    }
+    let stream_bytes: Vec<(&str, Vec<u8>, u64)> = [
+        ("users", snapshot.users),
+        ("index", snapshot.index),
+        ("receipts", snapshot.receipts),
+    ]
+    .into_iter()
+    .map(|(name, values)| Ok((name, rows(values, name)?, values.len() as u64)))
+    .collect::<Result<_>>()?;
+    let mut required = (CHUNK as u64) * 2;
+    for (_, b, _) in &stream_bytes {
+        required = required
+            .checked_add(b.len() as u64)
+            .ok_or(MediaError::Space)?;
+    }
+    let max_payload_bytes = max_snapshot_payload_bytes(&config.usb_type);
+    let mut total_payload: u64 = 0;
+    for row in snapshot.index {
+        check_index_meta(row, snapshot.payload_lens)?;
+        if row.get("role").and_then(Value::as_str) == Some("CARRY") {
+            let id = line_key(row, "index")?;
+            let &len = snapshot
+                .payload_lens
+                .get(&id)
+                .ok_or(bad("missing payload"))?;
+            if len > 20 * CHUNK as u64 {
+                return Err(bad("payload size"));
+            }
+            total_payload = total_payload
+                .checked_add(len)
+                .ok_or(MediaError::Space)?;
+            if total_payload > max_payload_bytes {
+                return Err(bad("snapshot exceeds implementation limit"));
+            }
+            required = required.checked_add(len).ok_or(MediaError::Space)?;
+        }
     }
     let generation = previous.as_ref().map_or(1, |p| p.commit.generation + 1);
     let parent = previous.as_ref().map(|p| p.commit.commit_id.clone());
@@ -1187,36 +1475,67 @@ pub fn publish_with_previous_meta<F: Fn() -> bool>(
             sync_dir(root)?;
         }
     }
+    // If previous crashed orphans prevent publishing on a constrained USB drive,
+    // reclaim already-orphaned artifacts while verified COMMIT.json / COMMIT.prev remain untouched.
+    if fs2::available_space(root)? < required {
+        if previous.is_some() {
+            cleanup_orphans(root);
+            let _ = sync_dir(root);
+        }
+        if fs2::available_space(root)? < required {
+            return Err(MediaError::Space);
+        }
+    }
     fs::create_dir(&stage)?;
     fs::create_dir(stage.join("meta"))?;
     fs::create_dir(stage.join("payloads"))?;
     let result = (|| -> Result<Commit> {
         write(&stage.join("usb_config.json"), &config_bytes)?;
         let mut streams = Vec::new();
-        for (name, values) in [
-            ("users", &snapshot.users),
-            ("index", &snapshot.index),
-            ("receipts", &snapshot.receipts),
-        ] {
-            let b = rows(values, name)?;
+        for (name, b, line_count) in &stream_bytes {
             let filename = format!("meta/{name}.jsonl");
-            write(&stage.join(&filename), &b)?;
+            write(&stage.join(&filename), b)?;
             streams.push(Stream {
                 name: filename,
                 bytes: b.len() as u64,
-                lines: values.len() as u64,
+                lines: *line_count,
                 chunks: b.chunks(CHUNK).map(hash).collect(),
             });
         }
-        for row in &snapshot.index {
-            check_index(row, &snapshot.payloads)?;
+        for row in snapshot.index {
             if row.get("role").and_then(Value::as_str) == Some("CARRY") {
                 let id = line_key(row, "index")?;
+                let h = row.get("header").ok_or(bad("header"))?;
+                let expected_size = h
+                    .get("payload_size")
+                    .and_then(Value::as_u64)
+                    .ok_or(bad("payload mismatch"))?;
+                let expected_hash = h
+                    .get("payload_hash")
+                    .and_then(Value::as_str)
+                    .ok_or(bad("payload mismatch"))?;
                 let bucket = stage.join("payloads").join(&id[..2]);
                 if !bucket.exists() {
                     fs::create_dir(&bucket)?;
                 }
-                write(&bucket.join(format!("{id}.ffm")), &snapshot.payloads[&id])?;
+                let dst = bucket.join(format!("{id}.ffm"));
+                match provide_payload(&id)? {
+                    PayloadData::Borrowed(bytes) => {
+                        if bytes.len() as u64 != expected_size || hash(bytes) != expected_hash {
+                            return Err(bad("payload mismatch"));
+                        }
+                        write(&dst, bytes)?;
+                    }
+                    PayloadData::Owned(bytes) => {
+                        if bytes.len() as u64 != expected_size || hash(&bytes) != expected_hash {
+                            return Err(bad("payload mismatch"));
+                        }
+                        write(&dst, &bytes)?;
+                    }
+                    PayloadData::CopyFile(src) => {
+                        copy_and_verify_payload_file(&src, &dst, expected_size, expected_hash)?;
+                    }
+                }
                 sync_dir(&bucket)?;
             }
         }
@@ -1284,7 +1603,8 @@ pub fn publish_with_previous_meta<F: Fn() -> bool>(
         if verified.read_only || verified.commit != c {
             return Err(bad("published commit verification"));
         }
-        // Best-effort cleanup of obsolete generation directories older than COMMIT.prev (gen_{N-1}).
+        // Best-effort cleanup of obsolete generation directories older than COMMIT.prev (gen_{N-1})
+        // and any verified-obsolete .orphan-* crash remnants once the new commit is safely durable.
         let keep_floor = c.generation.saturating_sub(1);
         if let Ok(entries) = fs::read_dir(root) {
             for entry in entries.flatten() {
@@ -1303,6 +1623,8 @@ pub fn publish_with_previous_meta<F: Fn() -> bool>(
                 }
             }
         }
+        cleanup_orphans(root);
+        let _ = sync_dir(root);
         Ok(c)
     })();
     // Preserve failed staging and unpublished candidates as evidence. Never infer publication from their presence.
@@ -1410,6 +1732,64 @@ pub fn scan(
 
 pub fn available_space(path: &Path) -> std::io::Result<u64> {
     fs2::available_space(path)
+}
+
+pub fn total_space(path: &Path) -> std::io::Result<u64> {
+    fs2::total_space(path)
+}
+
+fn dir_tree_bytes(path: &Path) -> u64 {
+    let mut total = 0u64;
+    if let Ok(entries) = fs::read_dir(path) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if let Ok(meta) = fs::symlink_metadata(&p) {
+                if meta.file_type().is_dir() {
+                    total = total.saturating_add(dir_tree_bytes(&p));
+                } else if meta.file_type().is_file() {
+                    total = total.saturating_add(meta.len());
+                }
+            }
+        }
+    }
+    total
+}
+
+/// Measure Firefly-owned storage under `root`: `(committed_gen_bytes, reclaimable_transient_bytes)`.
+pub fn managed_storage_bytes(root: &Path, active_generation: u64) -> (u64, u64) {
+    let mut committed = 0u64;
+    let mut reclaimable = 0u64;
+    if let Ok(entries) = fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(s) = name.to_str() else { continue };
+            let p = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            let size = if meta.file_type().is_dir() {
+                dir_tree_bytes(&p)
+            } else if meta.file_type().is_file() {
+                meta.len()
+            } else {
+                0
+            };
+            if let Some(num_str) = s.strip_prefix("gen_") {
+                if num_str.len() == 6 && num_str.bytes().all(|b| b.is_ascii_digit()) {
+                    if let Ok(gen_num) = num_str.parse::<u64>() {
+                        if gen_num <= active_generation {
+                            committed = committed.saturating_add(size);
+                        } else {
+                            reclaimable = reclaimable.saturating_add(size);
+                        }
+                    }
+                }
+            } else if s == ".staging" || s.starts_with(".orphan-") {
+                reclaimable = reclaimable.saturating_add(size);
+            }
+        }
+    }
+    (committed, reclaimable)
 }
 
 #[cfg(test)]

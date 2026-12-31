@@ -87,7 +87,7 @@ async function runAcceptance(fixture) {
   try {
     step='登录页项目简介、使用协议勾选与注册密码确认'; trace(step);
     await click('项目简介');
-    await until(()=>q('[role=dialog]')?.textContent.includes('1.0.1') && q('[role=dialog]')?.textContent.includes('PolyForm Noncommercial 1.0.0') && q('[role=dialog]')?.textContent.includes('愿「萤火之光」伴你身边，希望永在！'),'登录页项目简介弹窗');
+    await until(()=>q('[role=dialog]')?.textContent.includes('1.0.2') && q('[role=dialog]')?.textContent.includes('PolyForm Noncommercial 1.0.0') && q('[role=dialog]')?.textContent.includes('愿「萤火之光」伴你身边，希望永在！'),'登录页项目简介弹窗');
     await click('关闭');
     await click('创建账号');
     if(!button('确认创建')?.disabled) throw Error('未勾选使用协议时不应允许创建账号');
@@ -136,9 +136,9 @@ async function runAcceptance(fixture) {
     step='管理员设置'; trace(step);
     await click('节点管理');
     const defaults = {
-      direct_limit: 20,
+      direct_limit: 50,
       public_limit: 5,
-      cold_limit: 5,
+      cold_limit: 15,
       pow_bits: 20,
       usb_payload_bytes: 268435456,
       core_usb_payload_bytes: 2147483648,
@@ -146,7 +146,7 @@ async function runAcceptance(fixture) {
     for(const [key,v] of Object.entries(defaults)) {
       await until(() => q('[name='+key+']')?.value === String(v),key);
     }
-    observed.push('默认值 · DIRECT 20 / PUBLIC 5 / 冷启动 5 / PoW 20 / 萤火 U 盘 256 MiB / 骨干 U 盘 2 GiB');
+    observed.push('默认值 · DIRECT 50 / PUBLIC 5 / 冷启动 15 / PoW 20 / 萤火 U 盘 256 MiB / 骨干 U 盘 2 GiB');
     step='节点角色';
     await fill('article select','CORE_NODE');
     await until(()=>q('[role=alertdialog]')?.textContent.includes('至少 8 GB 物理内存') && q('[role=alertdialog]')?.textContent.includes('2 GiB'),'切换骨干节点内存与磁盘要求确认弹窗');
@@ -494,7 +494,7 @@ async function runAcceptance(fixture) {
     await fill('article select','15');
 
     // Verify sidebar footer buttons (version/about + terms modal, static lines removed)
-    if(!q('.version-btn')?.textContent.includes('1.0.1')) throw Error('左下角版本号未显示 1.0.1');
+    if(!q('.version-btn')?.textContent.includes('1.0.2')) throw Error('左下角版本号未显示 1.0.2');
     const sidebarFootText = q('.sidebar-foot')?.textContent || '';
     if(sidebarFootText.includes('全离线本地加密存储') || sidebarFootText.includes('协议 ffusb/3.1')) {
       throw Error('左下角不应再展示静态协议/存储说明文字');

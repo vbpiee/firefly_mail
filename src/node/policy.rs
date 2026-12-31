@@ -44,9 +44,9 @@ pub struct AdmissionPolicy {
 impl Default for AdmissionPolicy {
     fn default() -> Self {
         Self {
-            direct_limit: 20,
+            direct_limit: 50,
             public_limit: 5,
-            cold_limit: 5,
+            cold_limit: 15,
             pow_bits: POW_DIFFICULTY,
             pool_bytes: 10 * 1024 * 1024 * 1024,
             batch_global_limit: default_batch_global_limit(),
@@ -258,6 +258,7 @@ pub struct ImportReport {
     pub accepted: usize,
     pub public_accepted: usize,
     pub existing: usize,
+    pub expired_skipped: usize,
     pub rejected: BTreeMap<&'static str, usize>,
 }
 
@@ -272,6 +273,9 @@ impl std::fmt::Display for ImportReport {
         )?;
         for (reason, count) in &self.rejected {
             write!(f, " · {reason} {count}")?;
+        }
+        if self.expired_skipped > 0 {
+            write!(f, "（已忽略过期 {}）", self.expired_skipped)?;
         }
         Ok(())
     }

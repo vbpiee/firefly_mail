@@ -19,7 +19,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 BINARY_PATH=""
 OUTPUT_DIR="$REPO_ROOT/out"
-OS_VERSION="1.0.1"
+OS_VERSION="1.0.2"
 DEBIAN_MIRROR="http://deb.debian.org/debian"
 DEBIAN_SECURITY_MIRROR="http://security.debian.org/debian-security"
 RIME_ICE_DIR=""

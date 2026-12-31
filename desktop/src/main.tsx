@@ -1510,9 +1510,9 @@ function Mailbox({
                       value={ttlDays}
                       onChange={e => setTtlDays(Number(e.target.value) as TtlDays)}
                     >
-                      <option value={3}>3 天</option>
-                      <option value={7}>7 天（默认）</option>
-                      <option value={14}>14 天</option>
+                      <option value={3}>3 天（仅同城短时）</option>
+                      <option value={7}>7 天（默认推荐）</option>
+                      <option value={14}>14 天（跨站/容灾）</option>
                     </select>
                   </label>
                 </div>

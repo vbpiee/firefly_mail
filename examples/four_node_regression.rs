@@ -1103,6 +1103,8 @@ fn main() -> Result<()> {
     // Return receipts through Yi2 -> D -> Ding -> C -> Jia2 -> A -> C -> Ding -> D -> Yi2 -> B so relay pool cleans up before 5B.
     rr_t += 2 * HOUR;
     sync_node_usb(&nodes[&NodeId::D], &drives[&DriveId::Yi2], rr_t)?;
+    rr_t += 60;
+    sync_node_usb(&nodes[&NodeId::D], &drives[&DriveId::Ding], rr_t)?;
     rr_t += 6 * HOUR;
     sync_node_usb(&nodes[&NodeId::C], &drives[&DriveId::Ding], rr_t)?;
     rr_t += 2 * HOUR;
@@ -1114,6 +1116,18 @@ fn main() -> Result<()> {
     rr_t += 6 * HOUR;
     sync_node_usb(&nodes[&NodeId::D], &drives[&DriveId::Ding], rr_t)?;
     update_observations(&nodes, &mut tracked, rr_t)?;
+    for tm in &tracked[rr_a_start..] {
+        ensure!(
+            tm.sender_saw_all_confirmed_at.is_some(),
+            "检查点5A失败：{} 未完成全回执归还至发件人 Node-A",
+            tm.label
+        );
+        ensure!(
+            tm.payload_reclaimed_nodes_at.is_some(),
+            "检查点5A失败：{} 在全员签收后未从全部节点中转池回收载荷",
+            tm.label
+        );
+    }
 
     // 5B: 8 x ~5.0 MiB DIRECT mails (~40 MiB > 30 MiB); Bing2 carries batch 1 & is LOST, then Ding delivers ALL 8 in 2 zero-receipt trips!
     rr_t += HOUR;

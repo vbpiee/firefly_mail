@@ -42,6 +42,8 @@ pub enum NodeError {
     Locked(u64),
     #[error("cryptographic operation failed")]
     Crypto,
+    #[error("expired mail")]
+    Expired,
     #[error("invalid data: {0}")]
     Invalid(String),
     #[error("serialization: {0}")]
@@ -973,14 +975,21 @@ mod tests {
 
 use crate::media::Snapshot;
 use crate::protocol::{self, Header, PublicIdentity, Receipt};
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AdmitOutcome {
+    Accepted,
+    Existing,
+    PublicHydrated,
+    Skipped,
+}
+
 fn protocol_error(e: anyhow::Error) -> NodeError {
     NodeError::Invalid(e.to_string())
 }
 impl Node {
-    pub fn import_identity(&self, identity: &PublicIdentity) -> Result<()> {
+    fn import_identity_in(db: &Connection, identity: &PublicIdentity) -> Result<()> {
         identity.validate().map_err(protocol_error)?;
-        let existing: Option<Vec<u8>> = self
-            .db
+        let existing: Option<Vec<u8>> = db
             .query_row(
                 "SELECT public_json FROM public_keys WHERE pk_fp=?1",
                 [&identity.pk_fp],
@@ -995,7 +1004,7 @@ impl Node {
             if !old.nickname.trim().is_empty() || identity.nickname.trim().is_empty() {
                 return Ok(());
             }
-            let is_local: bool = self.db.query_row(
+            let is_local: bool = db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM identities WHERE pk_fp=?1)",
                 [&identity.pk_fp],
                 |r| r.get(0),
@@ -1005,19 +1014,37 @@ impl Node {
             }
         }
         let bytes = serde_json::to_vec(identity)?;
-        self.db.execute(
+        db.execute(
             "INSERT INTO public_keys VALUES(?1,?2) ON CONFLICT(pk_fp) DO UPDATE SET public_json=excluded.public_json",
             params![identity.pk_fp, bytes],
         )?;
         Ok(())
     }
-    fn public_identity(&self, fp: &str) -> Result<PublicIdentity> {
-        let raw: Vec<u8> = self.db.query_row(
+    pub fn import_identity(&self, identity: &PublicIdentity) -> Result<()> {
+        Self::import_identity_in(&self.db, identity)
+    }
+    fn public_identity_in(db: &Connection, fp: &str) -> Result<PublicIdentity> {
+        let raw: Vec<u8> = db.query_row(
             "SELECT public_json FROM public_keys WHERE pk_fp=?1",
             [fp],
             |r| r.get(0),
         )?;
         Ok(serde_json::from_slice(&raw)?)
+    }
+    fn public_identity_cached(
+        db: &Connection,
+        cache: &mut std::collections::HashMap<String, PublicIdentity>,
+        fp: &str,
+    ) -> Result<PublicIdentity> {
+        if let Some(id) = cache.get(fp) {
+            return Ok(id.clone());
+        }
+        let id = Self::public_identity_in(db, fp)?;
+        cache.insert(fp.to_owned(), id.clone());
+        Ok(id)
+    }
+    fn public_identity(&self, fp: &str) -> Result<PublicIdentity> {
+        Self::public_identity_in(&self.db, fp)
     }
     pub fn add_identity(
         &self,
@@ -1049,11 +1076,11 @@ impl Node {
         secret.zeroize();
         result
     }
-    fn queue_local_delivery(tx: &rusqlite::Transaction<'_>, header: &Header) -> Result<()> {
+    fn queue_local_delivery(db: &Connection, header: &Header) -> Result<()> {
         if header.recipient_type == "DIRECT" {
             let hash = protocol::header_hash(header).map_err(protocol_error)?;
             for fp in &header.recipient_fps {
-                tx.execute(
+                db.execute(
                     "INSERT OR IGNORE INTO local_delivery(mail_id,receiver_fp,header_hash,expires_at,state) SELECT ?1,pk_fp,?2,?3,'WAIT_UNLOCK' FROM identities WHERE pk_fp=?4 AND active=1",
                     params![header.mail_id, &hash, header.expires_at, fp],
                 )?;
@@ -1061,9 +1088,8 @@ impl Node {
         }
         Ok(())
     }
-    fn last_trusted_clock(&self) -> Result<Option<u64>> {
-        let raw: Option<String> = self
-            .db
+    fn last_trusted_clock_in(db: &Connection) -> Result<Option<u64>> {
+        let raw: Option<String> = db
             .query_row(
                 "SELECT value FROM desktop_settings WHERE key='last_trusted_clock'",
                 [],
@@ -1073,11 +1099,11 @@ impl Node {
         Ok(raw.and_then(|v| v.parse::<u64>().ok()))
     }
 
-    fn admission_clock_ceiling(&self, now: u64) -> Result<u64> {
+    fn admission_clock_ceiling_in(db: &Connection, now: u64) -> Result<u64> {
         const MIN_PLAUSIBLE_EPOCH: u64 = 1_700_000_000;
         const MAX_BACKWARD_SKEW: u64 = 3600;
         const MAX_FORWARD_JUMP: u64 = 365 * 86400;
-        let prev = self.last_trusted_clock()?;
+        let prev = Self::last_trusted_clock_in(db)?;
         if now >= MIN_PLAUSIBLE_EPOCH {
             if let Some(last) = prev {
                 if now.saturating_add(MAX_BACKWARD_SKEW) < last
@@ -1092,9 +1118,13 @@ impl Node {
         }
     }
 
-    fn effective_expiry_now(&self, now: u64) -> Result<u64> {
+    fn admission_clock_ceiling(&self, now: u64) -> Result<u64> {
+        Self::admission_clock_ceiling_in(&self.db, now)
+    }
+
+    fn effective_expiry_now_in(db: &Connection, now: u64) -> Result<u64> {
         const MAX_FORWARD_JUMP: u64 = 365 * 86400;
-        if let Some(last) = self.last_trusted_clock()? {
+        if let Some(last) = Self::last_trusted_clock_in(db)? {
             if now > last.saturating_add(MAX_FORWARD_JUMP) {
                 return Ok(last);
             }
@@ -1103,41 +1133,67 @@ impl Node {
     }
 
     pub fn ingest(&self, header: &Header, payload: Option<&[u8]>, now: u64) -> Result<bool> {
-        self.admit(header, payload, now, &AdmissionPolicy::load(&self.db)?, 0, 0, None)
+        let mut tx = self.db.unchecked_transaction()?;
+        let policy = AdmissionPolicy::load(&tx)?;
+        let ceiling = Self::admission_clock_ceiling_in(&tx, now)?;
+        let expiry_now = Self::effective_expiry_now_in(&tx, now)?;
+        let trusted_sender = policy::is_trusted_sender(&tx, &header.sender_fp)?;
+        let active_local_fps: std::collections::HashSet<String> = {
+            let mut s = tx.prepare("SELECT pk_fp FROM identities WHERE active=1")?;
+            let out = s
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<std::result::Result<std::collections::HashSet<_>, _>>()?;
+            out
+        };
+        let mut pubkey_cache = std::collections::HashMap::new();
+        let need_payload = payload.is_some();
+        let outcome = Self::admit_in_tx(
+            &mut tx,
+            header,
+            need_payload,
+            &mut |_| Ok(payload.map(std::borrow::Cow::Borrowed)),
+            now,
+            ceiling,
+            expiry_now,
+            &policy,
+            0,
+            0,
+            None,
+            trusted_sender,
+            &active_local_fps,
+            &mut pubkey_cache,
+        )?;
+        tx.commit()?;
+        Ok(matches!(outcome, AdmitOutcome::Accepted | AdmitOutcome::PublicHydrated))
     }
 
-    fn admit(
-        &self,
+    #[allow(clippy::too_many_arguments)]
+    fn admit_in_tx<'a, F>(
+        tx: &mut rusqlite::Transaction<'_>,
         header: &Header,
-        payload: Option<&[u8]>,
+        need_payload: bool,
+        load_payload: &mut F,
         now: u64,
+        ceiling: u64,
+        expiry_now: u64,
         policy: &AdmissionPolicy,
         batch_count: u32,
         global_untrusted_batch_count: u32,
         batch: Option<(&str, usize)>,
-    ) -> Result<bool> {
+        trusted_sender: bool,
+        active_local_fps: &std::collections::HashSet<String>,
+        pubkey_cache: &mut std::collections::HashMap<String, PublicIdentity>,
+    ) -> Result<AdmitOutcome>
+    where
+        F: FnMut(&Header) -> Result<Option<std::borrow::Cow<'a, [u8]>>>,
+    {
         if policy.banned.contains(&header.sender_fp) {
             return Err(NodeError::Denied("黑名单"));
         }
-        if !protocol::meets_pow(header, policy.pow_bits).map_err(protocol_error)? {
-            return Err(NodeError::Denied("PoW 门槛"));
-        }
-        let sender = self.public_identity(&header.sender_fp)?;
-        protocol::verify_header(header, &sender).map_err(protocol_error)?;
-        let ceiling = self.admission_clock_ceiling(now)?;
-        if header.created_at > ceiling.saturating_add(protocol::MAX_FUTURE_SKEW_SECS) {
-            return Err(NodeError::Denied("未来时间戳"));
-        }
-        let expiry_now = self.effective_expiry_now(now)?;
         if expiry_now > header.expires_at.saturating_add(protocol::EXPIRY_GRACE_SECS) {
-            return Err(NodeError::Invalid("expired mail".into()));
+            return Err(NodeError::Expired);
         }
-        if let Some(p) = payload {
-            protocol::verify_payload(header, p).map_err(protocol_error)?;
-        }
-        let bytes = serde_json::to_vec(header)?;
-        let tx = self.db.unchecked_transaction()?;
-        let trusted_sender = policy::is_trusted_sender(&tx, &header.sender_fp)?;
+        // Fast-path duplicate check in relay before repeating PoW/Ed25519 verification.
         let previous: Option<(Vec<u8>, bool, bool)> = tx
             .query_row(
                 "SELECT header,completed,payload IS NULL FROM relay WHERE mail_id=?1",
@@ -1150,20 +1206,64 @@ impl Node {
             if h != *header {
                 return Err(NodeError::Invalid("conflicting mail id".into()));
             }
+            if policy.pow_bits > protocol::POW_DIFFICULTY
+                && !protocol::meets_pow(header, policy.pow_bits).map_err(protocol_error)?
+            {
+                return Err(NodeError::Denied("PoW 门槛"));
+            }
             if !completed {
-                if missing {
-                    if let Some(p) = payload {
-                        policy.check_or_evict_space(&tx, p.len(), trusted_sender)?;
-                        tx.execute(
+                if missing && need_payload {
+                    if let Some(p) = load_payload(header)? {
+                        protocol::verify_payload(header, &p).map_err(protocol_error)?;
+                        let sp = tx.savepoint()?;
+                        policy.check_or_evict_space(&sp, p.len(), trusted_sender)?;
+                        sp.execute(
                             "UPDATE relay SET payload=COALESCE(payload,?2) WHERE mail_id=?1",
-                            params![header.mail_id, p],
+                            params![header.mail_id, p.as_ref()],
                         )?;
+                        if header.recipient_type == "PUBLIC" {
+                            sp.execute(
+                                "INSERT OR IGNORE INTO public_arrivals VALUES(?1,?2)",
+                                params![header.mail_id, now],
+                            )?;
+                        }
+                        if header.recipient_type == "DIRECT"
+                            && header
+                                .recipient_fps
+                                .iter()
+                                .any(|fp| active_local_fps.contains(fp))
+                        {
+                            Self::queue_local_delivery(&sp, header)?;
+                        }
+                        sp.commit()?;
+                        if header.recipient_type == "PUBLIC" {
+                            return Ok(AdmitOutcome::PublicHydrated);
+                        }
+                        return Ok(AdmitOutcome::Existing);
                     }
                 }
-                Self::queue_local_delivery(&tx, header)?;
+                if header.recipient_type == "DIRECT"
+                    && header
+                        .recipient_fps
+                        .iter()
+                        .any(|fp| active_local_fps.contains(fp))
+                {
+                    Self::queue_local_delivery(tx, header)?;
+                }
             }
-            tx.commit()?;
-            return Ok(false);
+            return Ok(AdmitOutcome::Existing);
+        }
+        // PUBLIC messages without payload carry no receipts and must not create phantom arrivals.
+        if header.recipient_type == "PUBLIC" && !need_payload {
+            return Ok(AdmitOutcome::Skipped);
+        }
+        if !protocol::meets_pow(header, policy.pow_bits).map_err(protocol_error)? {
+            return Err(NodeError::Denied("PoW 门槛"));
+        }
+        let sender = Self::public_identity_cached(tx, pubkey_cache, &header.sender_fp)?;
+        protocol::verify_header(header, &sender).map_err(protocol_error)?;
+        if header.created_at > ceiling.saturating_add(protocol::MAX_FUTURE_SKEW_SECS) {
+            return Err(NodeError::Denied("未来时间戳"));
         }
         // Count new admissions for this physical batch across retries and restarts.
         let count = if let Some((commit, index)) = batch {
@@ -1192,40 +1292,60 @@ impl Node {
         } else {
             global_untrusted_batch_count
         };
-        policy.check_new(&tx, header, expiry_now, count, global_count, trusted_sender)?;
+        policy.check_new(tx, header, expiry_now, count, global_count, trusted_sender)?;
+        let payload = if need_payload {
+            load_payload(header)?
+        } else {
+            None
+        };
+        if header.recipient_type == "PUBLIC" && payload.is_none() {
+            return Ok(AdmitOutcome::Skipped);
+        }
+        if let Some(ref p) = payload {
+            protocol::verify_payload(header, p).map_err(protocol_error)?;
+        }
+        let bytes = serde_json::to_vec(header)?;
+        let sp = tx.savepoint()?;
         policy.check_or_evict_space(
-            &tx,
-            bytes.len() + payload.map_or(0, <[u8]>::len),
+            &sp,
+            bytes.len() + payload.as_ref().map_or(0, |p| p.len()),
             trusted_sender,
         )?;
-        tx.execute(
+        sp.execute(
             "INSERT INTO relay(mail_id,header,payload,expires_at) VALUES(?1,?2,?3,?4)",
-            params![header.mail_id, bytes, payload, header.expires_at],
+            params![header.mail_id, bytes, payload.as_deref(), header.expires_at],
         )?;
         if header.recipient_type == "PUBLIC" {
-            tx.execute(
+            sp.execute(
                 "INSERT OR IGNORE INTO public_arrivals VALUES(?1,?2)",
                 params![header.mail_id, now],
             )?;
         }
         if let Some((commit, index)) = batch {
             let deadline = header.expires_at.saturating_add(protocol::EXPIRY_GRACE_SECS);
-            tx.execute(
+            sp.execute(
                 "INSERT INTO admission_batches VALUES(?1,?2,?3,1,?4)
                 ON CONFLICT(commit_id,batch_no,sender) DO UPDATE SET admitted=admitted+1,deadline=MAX(deadline,excluded.deadline)",
                 params![commit, index, header.sender_fp, deadline],
             )?;
             if !trusted_sender {
-                tx.execute(
+                sp.execute(
                     "INSERT INTO admission_batches VALUES(?1,?2,'__UNTRUSTED_BATCH__',1,?3)
                     ON CONFLICT(commit_id,batch_no,sender) DO UPDATE SET admitted=admitted+1,deadline=MAX(deadline,excluded.deadline)",
                     params![commit, index, deadline],
                 )?;
             }
         }
-        Self::queue_local_delivery(&tx, header)?;
-        tx.commit()?;
-        Ok(true)
+        if header.recipient_type == "DIRECT"
+            && header
+                .recipient_fps
+                .iter()
+                .any(|fp| active_local_fps.contains(fp))
+        {
+            Self::queue_local_delivery(&sp, header)?;
+        }
+        sp.commit()?;
+        Ok(AdmitOutcome::Accepted)
     }
 
     fn try_process_one_delivery(
@@ -1263,30 +1383,53 @@ impl Node {
     /// Individual malformed or undecryptable messages are quarantined (`UNDECRYPTABLE`) without blocking others.
     pub fn process_unlocked(&self, session: &Session, now: u64) -> Result<usize> {
         {
-            let mut pending = self.db.prepare(
-                "SELECT r.header FROM relay r WHERE r.completed=0 AND r.payload IS NOT NULL AND r.expires_at+43200>=?1 AND json_extract(CAST(r.header AS TEXT),'$.recipient_type')='DIRECT'",
-            )?;
-            let headers = pending
-                .query_map([now], |r| r.get::<_, Vec<u8>>(0))?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            drop(pending);
-            if !headers.is_empty() {
-                let tx = self.db.unchecked_transaction()?;
+            let session_fps: std::collections::HashSet<String> = {
+                let mut s = self.db.prepare(
+                    "SELECT pk_fp FROM identities WHERE account_id=?1 AND active=1",
+                )?;
+                let out = s
+                    .query_map([&session.account_id], |r| r.get::<_, String>(0))?
+                    .collect::<std::result::Result<std::collections::HashSet<_>, _>>()?;
+                out
+            };
+            if !session_fps.is_empty() {
+                let mut pending = self.db.prepare(
+                    "SELECT r.header FROM relay r WHERE r.completed=0 AND r.payload IS NOT NULL AND r.expires_at+43200>=?1 AND json_extract(CAST(r.header AS TEXT),'$.recipient_type')='DIRECT'",
+                )?;
+                let headers = pending
+                    .query_map([now], |r| r.get::<_, Vec<u8>>(0))?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                drop(pending);
+                let mut to_queue: Vec<(Header, Vec<String>)> = Vec::new();
                 for raw in headers {
                     let Ok(h) = serde_json::from_slice::<Header>(&raw) else {
                         continue;
                     };
-                    let Ok(hash) = protocol::header_hash(&h) else {
-                        continue;
-                    };
-                    for fp in &h.recipient_fps {
-                        tx.execute(
-                            "INSERT OR IGNORE INTO local_delivery(mail_id,receiver_fp,header_hash,expires_at,state) SELECT ?1,pk_fp,?2,?3,'WAIT_UNLOCK' FROM identities WHERE account_id=?4 AND pk_fp=?5 AND active=1",
-                            params![h.mail_id, &hash, h.expires_at, session.account_id, fp],
-                        )?;
+                    let matched: Vec<String> = h
+                        .recipient_fps
+                        .iter()
+                        .filter(|fp| session_fps.contains(*fp))
+                        .cloned()
+                        .collect();
+                    if !matched.is_empty() {
+                        to_queue.push((h, matched));
                     }
                 }
-                tx.commit()?;
+                if !to_queue.is_empty() {
+                    let tx = self.db.unchecked_transaction()?;
+                    for (h, matched) in to_queue {
+                        let Ok(hash) = protocol::header_hash(&h) else {
+                            continue;
+                        };
+                        for fp in matched {
+                            tx.execute(
+                                "INSERT OR IGNORE INTO local_delivery(mail_id,receiver_fp,header_hash,expires_at,state) VALUES(?1,?2,?3,?4,'WAIT_UNLOCK')",
+                                params![h.mail_id, fp, &hash, h.expires_at],
+                            )?;
+                        }
+                    }
+                    tx.commit()?;
+                }
             }
         }
         let mut stmt = self.db.prepare(
@@ -1410,13 +1553,46 @@ impl Node {
         }
         Ok(count)
     }
-    pub fn ingest_receipt(&self, receipt: &Receipt) -> Result<bool> {
-        let raw:Vec<u8>=self.db.query_row("SELECT header FROM relay WHERE mail_id=?1 UNION ALL SELECT header FROM sender_original WHERE mail_id=?1 LIMIT 1",[&receipt.target_mail_id],|r|r.get(0))?;
+    fn ingest_receipt_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        receipt: &Receipt,
+        pubkey_cache: &mut std::collections::HashMap<String, PublicIdentity>,
+    ) -> Result<bool> {
+        let existing_raw: Option<Vec<u8>> = tx
+            .query_row(
+                "SELECT receipt FROM receipts WHERE mail_id=?1 AND receiver_fp=?2",
+                params![receipt.target_mail_id, receipt.receiver_fp],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(raw_r) = existing_raw {
+            if serde_json::from_slice::<Receipt>(&raw_r).ok().as_ref() == Some(receipt) {
+                let needs_complete: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM relay WHERE mail_id=?1 AND completed=0)",
+                    [&receipt.target_mail_id],
+                    |r| r.get(0),
+                )?;
+                let needs_evidence: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sender_original WHERE mail_id=?1 AND NOT EXISTS(SELECT 1 FROM sender_evidence WHERE mail_id=?1 AND receiver_fp=?2))",
+                    params![receipt.target_mail_id, receipt.receiver_fp],
+                    |r| r.get(0),
+                )?;
+                if !needs_complete && !needs_evidence {
+                    return Ok(false);
+                }
+            }
+        }
+        let raw: Vec<u8> = tx.query_row(
+            "SELECT header FROM relay WHERE mail_id=?1 UNION ALL SELECT header FROM sender_original WHERE mail_id=?1 LIMIT 1",
+            [&receipt.target_mail_id],
+            |r| r.get(0),
+        )?;
         let h: Header = serde_json::from_slice(&raw)?;
-        let sender = self.public_identity(&h.sender_fp)?;
-        let receiver = self.public_identity(&receipt.receiver_fp)?;
-        protocol::verify_receipt(receipt, &h, &sender, &receiver).map_err(protocol_error)?;
-        let tx = self.db.unchecked_transaction()?;
+        let sender = Self::public_identity_cached(tx, pubkey_cache, &h.sender_fp)?;
+        let receiver = Self::public_identity_cached(tx, pubkey_cache, &receipt.receiver_fp)?;
+        let h_hash = protocol::header_hash(&h).map_err(protocol_error)?;
+        protocol::verify_receipt_for_verified_header(receipt, &h, &h_hash, &receiver)
+            .map_err(protocol_error)?;
         let added = tx.execute(
             "INSERT OR IGNORE INTO receipts VALUES(?1,?2,?3)",
             params![h.mail_id, receipt.receiver_fp, serde_json::to_vec(receipt)?],
@@ -1433,6 +1609,12 @@ impl Node {
                 [&h.mail_id],
             )?;
         }
+        Ok(added)
+    }
+    pub fn ingest_receipt(&self, receipt: &Receipt) -> Result<bool> {
+        let tx = self.db.unchecked_transaction()?;
+        let mut pubkey_cache = std::collections::HashMap::new();
+        let added = Self::ingest_receipt_in_tx(&tx, receipt, &mut pubkey_cache)?;
         tx.commit()?;
         Ok(added)
     }
@@ -1506,6 +1688,15 @@ impl Node {
         )?;
         tx.execute("DELETE FROM pending_receipts WHERE deadline<?1", [now])?;
         tx.execute("DELETE FROM admission_batches WHERE deadline<?1", [now])?;
+        tx.execute(
+            "DELETE FROM desktop_reports WHERE rowid NOT IN (
+                SELECT rowid FROM (
+                    SELECT rowid, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY rowid DESC) AS rn
+                    FROM desktop_reports
+                ) WHERE rn <= 500
+            )",
+            [],
+        )?;
         tx.commit()?;
         Ok(n)
     }
@@ -1528,7 +1719,7 @@ impl Node {
             return Err(NodeError::Denied("未来时间戳"));
         }
         if now > header.expires_at.saturating_add(protocol::EXPIRY_GRACE_SECS) {
-            return Err(NodeError::Invalid("expired mail".into()));
+            return Err(NodeError::Expired);
         }
         protocol::verify_payload(header, payload).map_err(protocol_error)?;
         let owned: bool = self.db.query_row(
@@ -1669,6 +1860,33 @@ impl Node {
         Ok(true)
     }
 
+    fn finish_scan_ack(&self, root: &Path, commit: &crate::media::Commit) -> anyhow::Result<()> {
+        use crate::scan_session::{self, Budget};
+        scan_session::install(&self.db)?;
+        for stream in ["users", "index", "receipts"] {
+            while scan_session::scan_batch(&self.db, root, commit, stream, Budget::default())?
+                .has_more
+            {}
+        }
+        Ok(())
+    }
+
+    fn clear_scan_pending(&self, commit: &crate::media::Commit) -> anyhow::Result<()> {
+        use crate::scan_session;
+        let tx = self.db.unchecked_transaction()?;
+        for stream in ["users", "index", "receipts"] {
+            for (line, _) in scan_session::pending_rows(&tx, commit, stream)? {
+                scan_session::acknowledge(&tx, commit, stream, line)?;
+            }
+        }
+        tx.commit()?;
+        anyhow::ensure!(
+            scan_session::ready_to_publish(&self.db, commit)?,
+            "scan incomplete"
+        );
+        Ok(())
+    }
+
     pub fn scan_import(
         &self,
         root: &Path,
@@ -1676,45 +1894,110 @@ impl Node {
         core: bool,
         now: u64,
     ) -> anyhow::Result<ImportReport> {
-        use crate::scan_session::{self, Budget};
         anyhow::ensure!(!recovered.read_only, "recovered commit is read-only");
-        scan_session::install(&self.db)?;
-        for stream in ["users", "index", "receipts"] {
-            while scan_session::scan_batch(
-                &self.db,
-                root,
-                &recovered.commit,
-                stream,
-                Budget::default(),
-            )?
-            .has_more
-            {}
-        }
+        self.finish_scan_ack(root, &recovered.commit)?;
         // The same generation can become admissible after an unban or quota change.
-        let report = self.import_records(&recovered.snapshot, core, now, Some(&recovered.commit.commit_id))?;
-        {
-            let tx = self.db.unchecked_transaction()?;
-            for stream in ["users", "index", "receipts"] {
-                for (line, _) in scan_session::pending_rows(&tx, &recovered.commit, stream)? {
-                    scan_session::acknowledge(&tx, &recovered.commit, stream, line)?;
-                }
-            }
-            tx.commit()?;
-        }
-        anyhow::ensure!(
-            scan_session::ready_to_publish(&self.db, &recovered.commit)?,
-            "scan incomplete"
-        );
+        let report =
+            self.import_records(&recovered.snapshot, core, now, Some(&recovered.commit.commit_id))?;
+        self.clear_scan_pending(&recovered.commit)?;
         Ok(report)
     }
+
+    /// Streaming scan & import from a `RecoveredIndex`: loads individual `.ffm` payloads on demand
+    /// only for brand-new/backfill messages and drops each buffer immediately after DB insertion.
+    pub fn scan_import_index(
+        &self,
+        root: &Path,
+        recovered: &crate::media::RecoveredIndex,
+        core: bool,
+        now: u64,
+    ) -> anyhow::Result<ImportReport> {
+        anyhow::ensure!(!recovered.read_only, "recovered commit is read-only");
+        self.finish_scan_ack(root, &recovered.commit)?;
+        let report = self.import_records_core(
+            &recovered.users,
+            &recovered.index,
+            &recovered.receipts,
+            |h| {
+                if !recovered.payload_lens.contains_key(&h.mail_id) {
+                    return Ok(None);
+                }
+                let bytes = crate::media::read_payload_from_gen(
+                    &recovered.gen_dir,
+                    &h.mail_id,
+                    h.payload_size,
+                    &h.payload_hash,
+                )
+                .map_err(|e| NodeError::Invalid(e.to_string()))?;
+                Ok(Some(std::borrow::Cow::Owned(bytes)))
+            },
+            core,
+            now,
+            Some(&recovered.commit.commit_id),
+        )?;
+        self.clear_scan_pending(&recovered.commit)?;
+        Ok(report)
+    }
+
     pub fn import_snapshot(&self, snap: &Snapshot, core: bool, now: u64) -> Result<ImportReport> {
         self.import_records(snap, core, now, None)
     }
-    fn import_records(&self, snap: &Snapshot, core: bool, now: u64, commit: Option<&str>) -> Result<ImportReport> {
-        let policy = AdmissionPolicy::load(&self.db)?;
+
+    fn import_records(
+        &self,
+        snap: &Snapshot,
+        core: bool,
+        now: u64,
+        commit: Option<&str>,
+    ) -> Result<ImportReport> {
+        self.import_records_core(
+            &snap.users,
+            &snap.index,
+            &snap.receipts,
+            |h| Ok(snap.payloads.get(&h.mail_id).map(|v| std::borrow::Cow::Borrowed(v.as_slice()))),
+            core,
+            now,
+            commit,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn import_records_core<'a, F>(
+        &self,
+        users: &[serde_json::Value],
+        index: &[serde_json::Value],
+        receipts_raw: &[serde_json::Value],
+        mut load_payload: F,
+        core: bool,
+        now: u64,
+        commit: Option<&str>,
+    ) -> Result<ImportReport>
+    where
+        F: FnMut(&Header) -> Result<Option<std::borrow::Cow<'a, [u8]>>>,
+    {
+        let mut tx = self.db.unchecked_transaction()?;
+        let policy = AdmissionPolicy::load(&tx)?;
+        let ceiling = Self::admission_clock_ceiling_in(&tx, now)?;
+        let expiry_now = Self::effective_expiry_now_in(&tx, now)?;
         let mut report = ImportReport::default();
+
+        // Pre-parse incoming receipts and index them by (mail_id, receiver_fp).
+        let mut parsed_receipts: Vec<Receipt> = Vec::with_capacity(receipts_raw.len());
+        let mut receipts_by_pair: std::collections::HashMap<(String, String), Vec<usize>> =
+            std::collections::HashMap::new();
         let mut referenced_fps = std::collections::BTreeSet::new();
-        for value in &snap.index {
+        for value in receipts_raw {
+            if let Ok(r) = serde_json::from_value::<Receipt>(value.clone()) {
+                referenced_fps.insert(r.receiver_fp.clone());
+                let idx = parsed_receipts.len();
+                receipts_by_pair
+                    .entry((r.target_mail_id.clone(), r.receiver_fp.clone()))
+                    .or_default()
+                    .push(idx);
+                parsed_receipts.push(r);
+            }
+        }
+        for value in index {
             if let Some(h_val) = value.get("header") {
                 if let Ok(h) = serde_json::from_value::<Header>(h_val.clone()) {
                     referenced_fps.insert(h.sender_fp);
@@ -1722,24 +2005,54 @@ impl Node {
                 }
             }
         }
-        for value in &snap.receipts {
-            if let Ok(r) = serde_json::from_value::<Receipt>(value.clone()) {
-                referenced_fps.insert(r.receiver_fp);
-            }
-        }
-        for value in &snap.users {
+
+        let mut pubkey_cache: std::collections::HashMap<String, PublicIdentity> =
+            std::collections::HashMap::new();
+        for value in users {
             let Ok(id) = serde_json::from_value::<PublicIdentity>(value.clone()) else {
                 continue;
             };
             if !referenced_fps.contains(&id.pk_fp) || policy.banned.contains(&id.pk_fp) {
                 continue;
             }
-            let _ = self.import_identity(&id);
+            if Self::import_identity_in(&tx, &id).is_ok() {
+                pubkey_cache.entry(id.pk_fp.clone()).or_insert(id);
+            }
         }
-        for (index, batch) in snap.index.chunks(crate::scan_session::Budget::default().lines).enumerate() {
-            let mut trusted_rows: Vec<Header> = Vec::new();
-            let mut untrusted_rows: Vec<Header> = Vec::new();
+
+        let active_local_fps: std::collections::HashSet<String> = {
+            let mut s = tx.prepare("SELECT pk_fp FROM identities WHERE active=1")?;
+            let out = s
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<std::result::Result<std::collections::HashSet<_>, _>>()?;
+            out
+        };
+        let mut trusted_fps: std::collections::HashSet<String> = active_local_fps.clone();
+        {
+            let mut s = tx.prepare("SELECT DISTINCT fp FROM desktop_contacts WHERE verified=1")?;
+            for fp in s.query_map([], |r| r.get::<_, String>(0))? {
+                trusted_fps.insert(fp?);
+            }
+        }
+
+        for (batch_no, batch) in index
+            .chunks(crate::scan_session::Budget::default().lines)
+            .enumerate()
+        {
+            // Partition rows: active CARRY/incomplete EVIDENCE (prioritized) vs completed EVIDENCE
+            // that already carries full recipient receipts in this snapshot/DB.
+            let mut active_rows: Vec<(u8, bool, bool, Header)> = Vec::new();
+            let mut completed_evidence_rows: Vec<(bool, Header)> = Vec::new();
+
             for value in batch {
+                let Some(role) = value.get("role").and_then(serde_json::Value::as_str) else {
+                    *report.rejected.entry("信封校验").or_default() += 1;
+                    continue;
+                };
+                if !matches!(role, "CARRY" | "EVIDENCE") {
+                    *report.rejected.entry("信封校验").or_default() += 1;
+                    continue;
+                }
                 let Some(h_val) = value.get("header") else {
                     *report.rejected.entry("信封校验").or_default() += 1;
                     continue;
@@ -1748,51 +2061,109 @@ impl Node {
                     *report.rejected.entry("信封校验").or_default() += 1;
                     continue;
                 };
-                if policy::is_trusted_sender(&self.db, &h.sender_fp).unwrap_or(false) {
-                    trusted_rows.push(h);
-                } else {
-                    untrusted_rows.push(h);
+                if policy.banned.contains(&h.sender_fp) {
+                    *report.rejected.entry("黑名单").or_default() += 1;
+                    continue;
                 }
+                if expiry_now > h.expires_at.saturating_add(protocol::EXPIRY_GRACE_SECS) {
+                    report.expired_skipped += 1;
+                    continue;
+                }
+                let is_carry = role == "CARRY";
+                // PUBLIC without payload has no receipts and no readable body; ignore without phantom arrivals.
+                if h.recipient_type == "PUBLIC" && !is_carry {
+                    continue;
+                }
+                let is_trusted = trusted_fps.contains(&h.sender_fp);
+                if !is_carry
+                    && h.recipient_type == "DIRECT"
+                    && !h.recipient_fps.is_empty()
+                    && h.recipient_fps.iter().all(|fp| {
+                        receipts_by_pair.contains_key(&(h.mail_id.clone(), fp.clone()))
+                            || tx
+                                .query_row(
+                                    "SELECT EXISTS(SELECT 1 FROM receipts WHERE mail_id=?1 AND receiver_fp=?2)",
+                                    params![h.mail_id, fp],
+                                    |r| r.get::<_, bool>(0),
+                                )
+                                .unwrap_or(false)
+                    })
+                {
+                    completed_evidence_rows.push((is_trusted, h));
+                    continue;
+                }
+                let is_urgent = h.priority == "URGENT";
+                // Priority: trusted CARRY URGENT (0) < trusted CARRY NORMAL (1) < trusted incomplete EVIDENCE (2)
+                //         < untrusted CARRY URGENT (3) < untrusted CARRY NORMAL (4) < untrusted incomplete EVIDENCE (5)
+                let rank = (if is_trusted { 0 } else { 3 })
+                    + if is_carry {
+                        if is_urgent { 0 } else { 1 }
+                    } else {
+                        2
+                    };
+                active_rows.push((rank, is_trusted, is_carry, h));
             }
-            let mut per_sender = std::collections::HashMap::new();
+
+            active_rows.sort_by_key(|(rank, _, _, _)| *rank);
+
+            let mut per_sender: std::collections::HashMap<String, u32> =
+                std::collections::HashMap::new();
             let mut global_untrusted: u32 = 0;
-            for (is_trusted_group, h) in trusted_rows
-                .into_iter()
-                .map(|h| (true, h))
-                .chain(untrusted_rows.into_iter().map(|h| (false, h)))
-            {
-                let local: bool = self.db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM identities WHERE active=1 AND pk_fp IN (SELECT value FROM json_each(?1)))",
-                    [serde_json::to_string(&h.recipient_fps)?],
-                    |r| r.get(0),
-                )?;
-                let payload = if core || local || h.recipient_type == "PUBLIC" {
-                    snap.payloads.get(&h.mail_id).map(Vec::as_slice)
-                } else {
-                    None
-                };
+
+            let mut admit_active = |is_trusted_group: bool,
+                                    is_carry: bool,
+                                    h: &Header,
+                                    tx: &mut rusqlite::Transaction<'_>,
+                                    report: &mut ImportReport,
+                                    per_sender: &mut std::collections::HashMap<String, u32>,
+                                    global_untrusted: &mut u32,
+                                    pubkey_cache: &mut std::collections::HashMap<
+                                        String,
+                                        PublicIdentity,
+                                    >|
+             -> Result<()> {
+                let local = h
+                    .recipient_fps
+                    .iter()
+                    .any(|fp| active_local_fps.contains(fp));
+                let need_payload = is_carry && (core || local || h.recipient_type == "PUBLIC");
                 let count = per_sender.entry(h.sender_fp.clone()).or_insert(0);
-                match self.admit(
-                    &h,
-                    payload,
+                match Self::admit_in_tx(
+                    tx,
+                    h,
+                    need_payload,
+                    &mut load_payload,
                     now,
+                    ceiling,
+                    expiry_now,
                     &policy,
                     *count,
-                    global_untrusted,
-                    commit.map(|id| (id, index)),
+                    *global_untrusted,
+                    commit.map(|id| (id, batch_no)),
+                    is_trusted_group,
+                    &active_local_fps,
+                    pubkey_cache,
                 ) {
-                    Ok(true) => {
+                    Ok(AdmitOutcome::Accepted) => {
                         *count += 1;
                         if !is_trusted_group {
-                            global_untrusted = global_untrusted.saturating_add(1);
+                            *global_untrusted = global_untrusted.saturating_add(1);
                         }
                         report.accepted += 1;
                         if h.recipient_type == "PUBLIC" {
                             report.public_accepted += 1;
                         }
                     }
-                    Ok(false) => report.existing += 1,
-                    Err(NodeError::Denied(reason)) => *report.rejected.entry(reason).or_default() += 1,
+                    Ok(AdmitOutcome::PublicHydrated) => {
+                        report.existing += 1;
+                        report.public_accepted += 1;
+                    }
+                    Ok(AdmitOutcome::Existing) => report.existing += 1,
+                    Ok(AdmitOutcome::Skipped) => {}
+                    Err(NodeError::Expired) => report.expired_skipped += 1,
+                    Err(NodeError::Denied(reason)) => {
+                        *report.rejected.entry(reason).or_default() += 1
+                    }
                     Err(
                         NodeError::Invalid(_)
                         | NodeError::Json(_)
@@ -1800,37 +2171,191 @@ impl Node {
                     ) => *report.rejected.entry("信封校验").or_default() += 1,
                     Err(error) => return Err(error),
                 }
-            }
-        }
-        for value in &snap.receipts {
-            let Ok(r) = serde_json::from_value::<Receipt>(value.clone()) else {
-                continue;
+                Ok(())
             };
-            if self.ingest_receipt(&r).is_err() {
-                use sha2::{Digest, Sha256};
-                let bytes = serde_json::to_vec(&r)?;
-                if bytes.len() <= 1024 {
-                    let digest = hex::encode(Sha256::digest(&bytes));
-                    self.db.execute("INSERT OR IGNORE INTO pending_receipts SELECT ?1,?2,?3,?4 WHERE (SELECT count(*) FROM pending_receipts)<2000",params![digest,r.target_mail_id,bytes,now.saturating_add(43200)])?;
+
+            for (_, is_trusted_group, is_carry, h) in active_rows {
+                admit_active(
+                    is_trusted_group,
+                    is_carry,
+                    &h,
+                    &mut tx,
+                    &mut report,
+                    &mut per_sender,
+                    &mut global_untrusted,
+                    &mut pubkey_cache,
+                )?;
+            }
+
+            // Archive already-completed EVIDENCE tombstones directly as completed=1 without consuming
+            // in-flight active quotas (direct_limit / cold_limit / batch_global_limit / untrusted_total_limit).
+            for (is_trusted, h) in completed_evidence_rows {
+                let previous: Option<Vec<u8>> = tx
+                    .query_row(
+                        "SELECT header FROM relay WHERE mail_id=?1",
+                        [&h.mail_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(old) = previous {
+                    match serde_json::from_slice::<Header>(&old) {
+                        Ok(old_h) if old_h == h => report.existing += 1,
+                        _ => *report.rejected.entry("信封校验").or_default() += 1,
+                    }
+                    continue;
+                }
+                if !protocol::meets_pow(&h, policy.pow_bits).unwrap_or(false) {
+                    *report.rejected.entry("PoW 门槛").or_default() += 1;
+                    continue;
+                }
+                let Ok(sender) = Self::public_identity_cached(&tx, &mut pubkey_cache, &h.sender_fp)
+                else {
+                    *report.rejected.entry("信封校验").or_default() += 1;
+                    continue;
+                };
+                if protocol::verify_header(&h, &sender).is_err() {
+                    *report.rejected.entry("信封校验").or_default() += 1;
+                    continue;
+                }
+                if h.created_at > ceiling.saturating_add(protocol::MAX_FUTURE_SKEW_SECS) {
+                    *report.rejected.entry("未来时间戳").or_default() += 1;
+                    continue;
+                }
+                let Ok(h_hash) = protocol::header_hash(&h) else {
+                    *report.rejected.entry("信封校验").or_default() += 1;
+                    continue;
+                };
+                let mut verified_receipts: Vec<(PublicIdentity, Receipt)> =
+                    Vec::with_capacity(h.recipient_fps.len());
+                let mut quorum_ok = true;
+                for fp in &h.recipient_fps {
+                    let Ok(receiver) = Self::public_identity_cached(&tx, &mut pubkey_cache, fp)
+                    else {
+                        quorum_ok = false;
+                        break;
+                    };
+                    let mut matched: Option<Receipt> = None;
+                    if let Some(indices) = receipts_by_pair.get(&(h.mail_id.clone(), fp.clone())) {
+                        for &r_idx in indices {
+                            let cand = &parsed_receipts[r_idx];
+                            if protocol::verify_receipt_for_verified_header(
+                                cand, &h, &h_hash, &receiver,
+                            )
+                            .is_ok()
+                            {
+                                matched = Some(cand.clone());
+                                break;
+                            }
+                        }
+                    }
+                    if matched.is_none() {
+                        if let Ok(Some(db_raw)) = tx
+                            .query_row(
+                                "SELECT receipt FROM receipts WHERE mail_id=?1 AND receiver_fp=?2",
+                                params![h.mail_id, fp],
+                                |r| r.get::<_, Vec<u8>>(0),
+                            )
+                            .optional()
+                        {
+                            if let Ok(cand) = serde_json::from_slice::<Receipt>(&db_raw) {
+                                if protocol::verify_receipt_for_verified_header(
+                                    &cand, &h, &h_hash, &receiver,
+                                )
+                                .is_ok()
+                                {
+                                    matched = Some(cand);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(rec) = matched {
+                        verified_receipts.push((receiver, rec));
+                    } else {
+                        quorum_ok = false;
+                        break;
+                    }
+                }
+                if !quorum_ok {
+                    // Forged or incomplete receipt: fall back to standard quota-checked admission.
+                    admit_active(
+                        is_trusted,
+                        false,
+                        &h,
+                        &mut tx,
+                        &mut report,
+                        &mut per_sender,
+                        &mut global_untrusted,
+                        &mut pubkey_cache,
+                    )?;
+                    continue;
+                }
+                let bytes = serde_json::to_vec(&h)?;
+                let sp = tx.savepoint()?;
+                match policy.check_or_evict_space(&sp, bytes.len(), is_trusted) {
+                    Ok(_) => {
+                        sp.execute(
+                            "INSERT INTO relay(mail_id,header,payload,completed,expires_at) VALUES(?1,?2,NULL,1,?3)",
+                            params![h.mail_id, bytes, h.expires_at],
+                        )?;
+                        for (receiver, rec) in verified_receipts {
+                            sp.execute(
+                                "INSERT OR IGNORE INTO receipts VALUES(?1,?2,?3)",
+                                params![h.mail_id, rec.receiver_fp, serde_json::to_vec(&rec)?],
+                            )?;
+                            sp.execute(
+                                "INSERT OR IGNORE INTO sender_evidence SELECT i.account_id,i.pk_fp,?1,?2,?3 FROM identities i JOIN account_messages m ON m.account_id=i.account_id AND m.owner_fp=i.pk_fp AND m.mail_id=?1 AND m.origin='SENT' WHERE i.pk_fp=?4",
+                                params![
+                                    h.mail_id,
+                                    rec.receiver_fp,
+                                    serde_json::to_vec(&(&h, &sender, &receiver, &rec))?,
+                                    h.sender_fp
+                                ],
+                            )?;
+                        }
+                        sp.commit()?;
+                        report.accepted += 1;
+                    }
+                    Err(NodeError::Denied(reason)) => {
+                        *report.rejected.entry(reason).or_default() += 1;
+                    }
+                    Err(e) => return Err(e),
                 }
             }
         }
-        let mut stmt = self.db.prepare(
-            "SELECT record_hash,receipt FROM pending_receipts WHERE deadline>=?1 LIMIT 2000",
-        )?;
-        let rows = stmt
-            .query_map([now], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        drop(stmt);
-        for (hash, bytes) in rows {
-            let r: Receipt = serde_json::from_slice(&bytes)?;
-            if self.ingest_receipt(&r).is_ok() {
-                self.db
-                    .execute("DELETE FROM pending_receipts WHERE record_hash=?1", [hash])?;
+
+        for r in &parsed_receipts {
+            if Self::ingest_receipt_in_tx(&tx, r, &mut pubkey_cache).is_err() {
+                use sha2::{Digest, Sha256};
+                let bytes = serde_json::to_vec(r)?;
+                if bytes.len() <= 1024 {
+                    let digest = hex::encode(Sha256::digest(&bytes));
+                    tx.execute(
+                        "INSERT OR IGNORE INTO pending_receipts SELECT ?1,?2,?3,?4 WHERE (SELECT count(*) FROM pending_receipts)<2000",
+                        params![digest, r.target_mail_id, bytes, now.saturating_add(43200)],
+                    )?;
+                }
             }
         }
+
+        let pending_rows: Vec<(String, Vec<u8>)> = {
+            let mut stmt = tx.prepare(
+                "SELECT record_hash,receipt FROM pending_receipts WHERE deadline>=?1 LIMIT 2000",
+            )?;
+            let out = stmt
+                .query_map([now], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            out
+        };
+        for (hash, bytes) in pending_rows {
+            if let Ok(r) = serde_json::from_slice::<Receipt>(&bytes) {
+                if Self::ingest_receipt_in_tx(&tx, &r, &mut pubkey_cache).is_ok() {
+                    tx.execute("DELETE FROM pending_receipts WHERE record_hash=?1", [hash])?;
+                }
+            }
+        }
+        tx.commit()?;
         Ok(report)
     }
 }
@@ -1971,14 +2496,13 @@ impl Node {
     {
         use crate::media;
         on_progress(15, "校验 U 盘快照与访问权限…");
-        let old = media::recover(path)?;
+        let old = media::recover_index(path)?;
         anyhow::ensure!(!old.read_only, "介质处于只读恢复状态");
-        self.remember_volume(&old)?;
+        self.remember_volume_meta(&old.commit, &old.config, &old.config_bytes)?;
         let core = self.node_role()? == "CORE_NODE";
         self.check_volume_access(session, &old.config)?;
 
         let old_carry_ids: std::collections::BTreeSet<String> = old
-            .snapshot
             .index
             .iter()
             .filter(|row| row["role"] == "CARRY")
@@ -1991,7 +2515,7 @@ impl Node {
             .collect();
 
         on_progress(35, "扫描并导入 U 盘邮件与回执…");
-        let admission = self.scan_import(path, &old, core, now)?;
+        let admission = self.scan_import_index(path, &old, core, now)?;
         on_progress(55, "解密本账号新邮件并生成回执…");
         let count = match self.process_unlocked(session, now) {
             Ok(n) => n,
@@ -2019,30 +2543,37 @@ impl Node {
         let hard_cap = media::max_snapshot_payload_bytes(&old.config.usb_type);
         let free_bytes = media::available_space(path)
             .unwrap_or_else(|_| configured_budget.saturating_mul(2));
-        let disk_budget = if free_bytes >= 16 * 1024 * 1024 {
-            free_bytes - 16 * 1024 * 1024
-        } else {
-            free_bytes.saturating_sub(4 * 1024 * 1024)
-        };
+        let (committed_gen_bytes, reclaimable_bytes) =
+            media::managed_storage_bytes(path, old.commit.generation);
+        let effective_free = free_bytes.saturating_add(reclaimable_bytes);
+        let total_bytes = media::total_space(path)
+            .unwrap_or_else(|_| effective_free.saturating_add(committed_gen_bytes));
+        let usable_bytes = total_bytes.min(effective_free.saturating_add(committed_gen_bytes));
+        let free_margin = (usable_bytes / 4).min(16 * 1024 * 1024);
+        let total_reserve = (usable_bytes / 2).min(32 * 1024 * 1024);
+        let avail_budget = effective_free.saturating_sub(free_margin);
+        let steady_budget = usable_bytes.saturating_sub(total_reserve) / 3;
+        let disk_budget = avail_budget.min(steady_budget);
         let effective_budget = configured_budget.min(hard_cap).min(disk_budget);
 
         let old_commit = old.commit;
         let old_config = old.config;
         let old_config_bytes = old.config_bytes;
-        let old_users = old.snapshot.users.clone();
-        let old_index = old.snapshot.index.clone();
-        let old_receipts = old.snapshot.receipts.clone();
-        let old_payload_lens: std::collections::BTreeMap<String, u64> = old
-            .snapshot
-            .payloads
-            .iter()
-            .map(|(k, v)| (k.clone(), v.len() as u64))
-            .collect();
-        let mut merged = old.snapshot;
+        let old_gen_dir = old.gen_dir;
+        let old_users = old.users.clone();
+        let old_index = old.index.clone();
+        let old_receipts = old.receipts.clone();
+        let old_payload_lens = old.payload_lens.clone();
+
+        let mut merged_users = old.users;
+        let mut merged_index = old.index;
+        let mut merged_receipts = old.receipts;
+        let mut merged_payload_lens = old.payload_lens;
+
         let mut existing_user_fps = std::collections::BTreeSet::new();
         let mut identities: std::collections::BTreeMap<String, PublicIdentity> =
             std::collections::BTreeMap::new();
-        for value in &merged.users {
+        for value in &merged_users {
             if let Ok(u) = serde_json::from_value::<PublicIdentity>(value.clone()) {
                 existing_user_fps.insert(u.pk_fp.clone());
                 identities.insert(u.pk_fp.clone(), u);
@@ -2051,13 +2582,13 @@ impl Node {
 
         let mut receipt_keys: std::collections::BTreeSet<(String, String)> =
             std::collections::BTreeSet::new();
-        for value in &merged.receipts {
+        for value in &merged_receipts {
             if let Ok(r) = serde_json::from_value::<Receipt>(value.clone()) {
                 receipt_keys.insert((r.target_mail_id.clone(), r.receiver_fp.clone()));
             }
         }
 
-        // Load eligible relay metadata (without loading unselected payload BLOBs into RAM).
+        // Load eligible relay metadata (without loading any payload BLOBs into RAM).
         struct RelayEntry {
             header: Header,
             completed: bool,
@@ -2107,7 +2638,7 @@ impl Node {
         // Gather all relevant mail_ids (on old USB or eligible in local relay) and attach any known receipts.
         let mut relevant_ids: std::collections::BTreeSet<String> =
             relay_by_id.keys().cloned().collect();
-        for row in &merged.index {
+        for row in &merged_index {
             if let Some(id) = row
                 .get("header")
                 .and_then(|h| h.get("mail_id"))
@@ -2126,7 +2657,7 @@ impl Node {
                     if let Ok(rec) = serde_json::from_slice::<Receipt>(&raw) {
                         if receipt_keys.insert((rec.target_mail_id.clone(), rec.receiver_fp.clone()))
                         {
-                            merged.receipts.push(serde_json::to_value(&rec)?);
+                            merged_receipts.push(serde_json::to_value(&rec)?);
                         }
                     }
                 }
@@ -2135,7 +2666,7 @@ impl Node {
 
         // Ensure identities map contains all fps needed to check receipt quorums.
         let mut needed_fps = std::collections::BTreeSet::new();
-        for row in &merged.index {
+        for row in &merged_index {
             if let Ok(h) = serde_json::from_value::<Header>(row["header"].clone()) {
                 needed_fps.insert(h.sender_fp);
                 needed_fps.extend(h.recipient_fps);
@@ -2153,16 +2684,57 @@ impl Node {
             }
         }
 
-        let receipts: Vec<Receipt> = merged
-            .receipts
-            .iter()
-            .filter_map(|v| serde_json::from_value(v.clone()).ok())
-            .collect();
+        // Index receipts by (mail_id, receiver_fp) once in O(R) to avoid O(N * R) scans.
+        let mut receipts_by_pair: std::collections::HashMap<(String, String), Vec<Receipt>> =
+            std::collections::HashMap::new();
+        for v in &merged_receipts {
+            if let Ok(rec) = serde_json::from_value::<Receipt>(v.clone()) {
+                receipts_by_pair
+                    .entry((rec.target_mail_id.clone(), rec.receiver_fp.clone()))
+                    .or_default()
+                    .push(rec);
+            }
+        }
+        let has_verified_quorum = |header: &Header| -> bool {
+            if header.recipient_type != "DIRECT" || header.recipient_fps.is_empty() {
+                return false;
+            }
+            let Some(sender) = identities.get(&header.sender_fp) else {
+                return false;
+            };
+            if !header
+                .recipient_fps
+                .iter()
+                .all(|fp| receipts_by_pair.contains_key(&(header.mail_id.clone(), fp.clone())))
+            {
+                return false;
+            }
+            if protocol::verify_header(header, sender).is_err() {
+                return false;
+            }
+            let Ok(h_hash) = protocol::header_hash(header) else {
+                return false;
+            };
+            header.recipient_fps.iter().all(|fp| {
+                identities.get(fp).is_some_and(|receiver| {
+                    receipts_by_pair
+                        .get(&(header.mail_id.clone(), fp.clone()))
+                        .is_some_and(|list| {
+                            list.iter().any(|receipt| {
+                                protocol::verify_receipt_for_verified_header(
+                                    receipt, header, &h_hash, receiver,
+                                )
+                                .is_ok()
+                            })
+                        })
+                })
+            })
+        };
 
-        // Add completed/evidence-only relay rows not yet in merged.index.
+        // Add completed/evidence-only DIRECT relay rows not yet in merged_index (never PUBLIC).
         let mut index_by_id: std::collections::BTreeMap<String, usize> =
             std::collections::BTreeMap::new();
-        for (idx, row) in merged.index.iter().enumerate() {
+        for (idx, row) in merged_index.iter().enumerate() {
             if let Some(id) = row
                 .get("header")
                 .and_then(|h| h.get("mail_id"))
@@ -2172,67 +2744,68 @@ impl Node {
             }
         }
         for entry in &relay_entries {
-            if (entry.completed || entry.payload_size.is_none())
+            if entry.header.recipient_type != "PUBLIC"
+                && (entry.completed || entry.payload_size.is_none())
                 && !index_by_id.contains_key(&entry.header.mail_id)
             {
-                let idx = merged.index.len();
+                let idx = merged_index.len();
                 index_by_id.insert(entry.header.mail_id.clone(), idx);
-                merged.index.push(serde_json::json!({
+                merged_index.push(serde_json::json!({
                     "role": "EVIDENCE",
                     "header": entry.header,
                 }));
             }
         }
 
-        // Promote CARRY -> EVIDENCE whenever all recipients have verified receipts.
-        for row in &mut merged.index {
+        // Promote CARRY -> EVIDENCE whenever all recipients have verified receipts (skipping existing EVIDENCE).
+        for row in &mut merged_index {
+            if row.get("role").and_then(|r| r.as_str()) != Some("CARRY") {
+                continue;
+            }
             let Ok(header) = serde_json::from_value::<Header>(row["header"].clone()) else {
                 continue;
             };
-            if header.recipient_type != "DIRECT" || header.recipient_fps.is_empty() {
-                continue;
-            }
-            let Some(sender) = identities.get(&header.sender_fp) else {
-                continue;
-            };
-            let all_received = header.recipient_fps.iter().all(|fp| {
-                identities.get(fp).is_some_and(|receiver| {
-                    receipts.iter().any(|receipt| {
-                        receipt.target_mail_id == header.mail_id
-                            && receipt.receiver_fp == *fp
-                            && protocol::verify_receipt(receipt, &header, sender, receiver).is_ok()
-                    })
-                })
-            });
-            if all_received {
+            if has_verified_quorum(&header) {
                 row["role"] = serde_json::json!("EVIDENCE");
-                merged.payloads.remove(&header.mail_id);
+                merged_payload_lens.remove(&header.mail_id);
             }
         }
 
-        // Prune expired and invalid-timestamp entries when the local clock is trusted.
+        // Prune expired/invalid-timestamp entries when the local clock is trusted, and strip any stale payloadless PUBLIC EVIDENCE.
         let mut expired_pruned = 0usize;
-        if clock_trusted {
-            merged.index.retain(|row| {
-                let drop_item = serde_json::from_value::<Header>(row["header"].clone())
-                    .ok()
-                    .is_some_and(|h| {
-                        now > h.expires_at.saturating_add(protocol::EXPIRY_GRACE_SECS)
-                            || media::is_invalid_timestamp_header(&h, now)
-                    });
-                if drop_item {
-                    if let Some(id) = row
-                        .get("header")
-                        .and_then(|h| h.get("mail_id"))
-                        .and_then(|v| v.as_str())
-                    {
-                        merged.payloads.remove(id);
-                    }
-                    expired_pruned += 1;
+        merged_index.retain(|row| {
+            let is_public_evidence = row.get("role").and_then(|r| r.as_str()) == Some("EVIDENCE")
+                && row
+                    .get("header")
+                    .and_then(|h| h.get("recipient_type"))
+                    .and_then(|v| v.as_str())
+                    == Some("PUBLIC");
+            if is_public_evidence {
+                return false;
+            }
+            if !clock_trusted {
+                return true;
+            }
+            let drop_item = serde_json::from_value::<Header>(row["header"].clone())
+                .ok()
+                .is_some_and(|h| {
+                    now > h.expires_at.saturating_add(protocol::EXPIRY_GRACE_SECS)
+                        || media::is_invalid_timestamp_header(&h, now)
+                });
+            if drop_item {
+                if let Some(id) = row
+                    .get("header")
+                    .and_then(|h| h.get("mail_id"))
+                    .and_then(|v| v.as_str())
+                {
+                    merged_payload_lens.remove(id);
                 }
-                !drop_item
-            });
-            merged.receipts.retain(|row| {
+                expired_pruned += 1;
+            }
+            !drop_item
+        });
+        if clock_trusted {
+            merged_receipts.retain(|row| {
                 serde_json::from_value::<Receipt>(row.clone())
                     .ok()
                     .is_none_or(|r| {
@@ -2244,7 +2817,7 @@ impl Node {
 
         // Rebuild index_by_id after pruning.
         index_by_id.clear();
-        for (idx, row) in merged.index.iter().enumerate() {
+        for (idx, row) in merged_index.iter().enumerate() {
             if let Some(id) = row
                 .get("header")
                 .and_then(|h| h.get("mail_id"))
@@ -2329,15 +2902,16 @@ impl Node {
 
         let mut candidates: Vec<CarryCandidate> = Vec::new();
         let mut seen_candidates = std::collections::BTreeSet::new();
-        for row in &merged.index {
+        for row in &merged_index {
             if row.get("role").and_then(|r| r.as_str()) == Some("CARRY") {
                 if let Ok(h) = serde_json::from_value::<Header>(row["header"].clone()) {
-                    let size = merged
-                        .payloads
+                    let size = merged_payload_lens
                         .get(&h.mail_id)
-                        .map_or(h.payload_size, |p| p.len() as u64);
+                        .copied()
+                        .unwrap_or(h.payload_size);
                     seen_candidates.insert(h.mail_id.clone());
-                    let &(push_count, last_pushed_at) = dispatch_hist.get(&h.mail_id).unwrap_or(&(0, 0));
+                    let &(push_count, last_pushed_at) =
+                        dispatch_hist.get(&h.mail_id).unwrap_or(&(0, 0));
                     candidates.push(CarryCandidate {
                         tier: score_tier(&h),
                         header: h,
@@ -2352,42 +2926,21 @@ impl Node {
         for entry in &relay_entries {
             if !entry.completed {
                 if let Some(size) = entry.payload_size {
-                    if !seen_candidates.contains(&entry.header.mail_id) {
-                        // Do not re-carry if merged receipts already prove full receipt quorum.
-                        let already_quorum = entry.header.recipient_type == "DIRECT"
-                            && !entry.header.recipient_fps.is_empty()
-                            && identities
-                                .get(&entry.header.sender_fp)
-                                .is_some_and(|sender| {
-                                    entry.header.recipient_fps.iter().all(|fp| {
-                                        identities.get(fp).is_some_and(|receiver| {
-                                            receipts.iter().any(|receipt| {
-                                                receipt.target_mail_id == entry.header.mail_id
-                                                    && receipt.receiver_fp == *fp
-                                                    && protocol::verify_receipt(
-                                                        receipt,
-                                                        &entry.header,
-                                                        sender,
-                                                        receiver,
-                                                    )
-                                                    .is_ok()
-                                            })
-                                        })
-                                    })
-                                });
-                        if !already_quorum {
-                            seen_candidates.insert(entry.header.mail_id.clone());
-                            let &(push_count, last_pushed_at) =
-                                dispatch_hist.get(&entry.header.mail_id).unwrap_or(&(0, 0));
-                            candidates.push(CarryCandidate {
-                                tier: score_tier(&entry.header),
-                                header: entry.header.clone(),
-                                size,
-                                from_relay: true,
-                                push_count,
-                                last_pushed_at,
-                            });
-                        }
+                    if !seen_candidates.contains(&entry.header.mail_id)
+                        && !has_verified_quorum(&entry.header)
+                    {
+                        seen_candidates.insert(entry.header.mail_id.clone());
+                        let &(push_count, last_pushed_at) = dispatch_hist
+                            .get(&entry.header.mail_id)
+                            .unwrap_or(&(0, 0));
+                        candidates.push(CarryCandidate {
+                            tier: score_tier(&entry.header),
+                            header: entry.header.clone(),
+                            size,
+                            from_relay: true,
+                            push_count,
+                            last_pushed_at,
+                        });
                     }
                 }
             }
@@ -2433,8 +2986,10 @@ impl Node {
             }
         }
 
-        // Demote unselected old CARRY items to EVIDENCE (keeping header, receipts, and users).
-        for row in &mut merged.index {
+        // Demote unselected old DIRECT CARRY items to EVIDENCE; drop unselected PUBLIC CARRY cleanly
+        // so downstream nodes never observe payloadless PUBLIC tombstones.
+        let mut drop_public_ids = std::collections::HashSet::new();
+        for row in &mut merged_index {
             if row.get("role").and_then(|r| r.as_str()) == Some("CARRY") {
                 if let Some(id) = row
                     .get("header")
@@ -2443,53 +2998,66 @@ impl Node {
                     .map(str::to_owned)
                 {
                     if !selected_carry.contains(&id) {
-                        row["role"] = serde_json::json!("EVIDENCE");
-                        merged.payloads.remove(&id);
+                        merged_payload_lens.remove(&id);
+                        if row
+                            .get("header")
+                            .and_then(|h| h.get("recipient_type"))
+                            .and_then(|v| v.as_str())
+                            == Some("PUBLIC")
+                        {
+                            drop_public_ids.insert(id);
+                        } else {
+                            row["role"] = serde_json::json!("EVIDENCE");
+                        }
                     }
                 }
             }
         }
+        if !drop_public_ids.is_empty() {
+            merged_index.retain(|row| {
+                row.get("header")
+                    .and_then(|h| h.get("mail_id"))
+                    .and_then(|v| v.as_str())
+                    .is_none_or(|id| !drop_public_ids.contains(id))
+            });
+            index_by_id.clear();
+            for (idx, row) in merged_index.iter().enumerate() {
+                if let Some(id) = row
+                    .get("header")
+                    .and_then(|h| h.get("mail_id"))
+                    .and_then(|v| v.as_str())
+                {
+                    index_by_id.insert(id.to_owned(), idx);
+                }
+            }
+        }
 
-        // Load payload BLOBs only for selected relay items and insert/upgrade in merged.
+        // Register selected relay CARRY items in merged_index & merged_payload_lens without loading BLOBs into RAM.
         for cand in &candidates {
             if cand.from_relay && selected_carry.contains(&cand.header.mail_id) {
-                let payload_opt: Option<Vec<u8>> = self
-                    .db
-                    .query_row(
-                        "SELECT payload FROM relay WHERE mail_id=?1",
-                        [&cand.header.mail_id],
-                        |r| r.get(0),
-                    )
-                    .optional()?
-                    .flatten();
-                let Some(payload_bytes) = payload_opt else {
-                    continue;
-                };
                 if let Some(&idx) = index_by_id.get(&cand.header.mail_id) {
-                    merged.index[idx]["role"] = serde_json::json!("CARRY");
+                    merged_index[idx]["role"] = serde_json::json!("CARRY");
                 } else {
-                    let idx = merged.index.len();
+                    let idx = merged_index.len();
                     index_by_id.insert(cand.header.mail_id.clone(), idx);
-                    merged.index.push(serde_json::json!({
+                    merged_index.push(serde_json::json!({
                         "role": "CARRY",
                         "header": cand.header,
                     }));
                 }
-                merged
-                    .payloads
-                    .insert(cand.header.mail_id.clone(), payload_bytes);
+                merged_payload_lens.insert(cand.header.mail_id.clone(), cand.size);
             }
         }
 
-        // Add any referenced identities not already present in merged.users.
+        // Add any referenced identities not already present in merged_users.
         let mut active_fps = std::collections::BTreeSet::new();
-        for row in &merged.index {
+        for row in &merged_index {
             if let Ok(h) = serde_json::from_value::<Header>(row["header"].clone()) {
                 active_fps.insert(h.sender_fp);
                 active_fps.extend(h.recipient_fps);
             }
         }
-        for row in &merged.receipts {
+        for row in &merged_receipts {
             if let Ok(r) = serde_json::from_value::<Receipt>(row.clone()) {
                 active_fps.insert(r.receiver_fp);
             }
@@ -2498,20 +3066,19 @@ impl Node {
             if !existing_user_fps.contains(fp) {
                 if let Some(id) = identities.get(fp) {
                     existing_user_fps.insert(fp.clone());
-                    merged.users.push(serde_json::to_value(id)?);
+                    merged_users.push(serde_json::to_value(id)?);
                 }
             }
         }
         if clock_trusted {
-            merged.users.retain(|row| {
+            merged_users.retain(|row| {
                 serde_json::from_value::<PublicIdentity>(row.clone())
                     .ok()
                     .is_none_or(|u| active_fps.contains(&u.pk_fp))
             });
         }
 
-        let sent_ids: std::collections::BTreeSet<&str> = merged
-            .index
+        let sent_ids: std::collections::BTreeSet<&str> = merged_index
             .iter()
             .filter(|row| row["role"] == "CARRY")
             .filter_map(|row| {
@@ -2524,7 +3091,7 @@ impl Node {
         let sent = sent_ids.len();
 
         on_progress(88, "原子写入新一代 U 盘快照…");
-        let commit = media::publish_with_previous_meta(
+        let commit = media::publish_streaming(
             path,
             Some(media::PreviousMeta {
                 commit: &old_commit,
@@ -2537,14 +3104,39 @@ impl Node {
                 read_only: false,
             }),
             None,
-            &merged,
+            &media::SnapshotMeta {
+                users: &merged_users,
+                index: &merged_index,
+                receipts: &merged_receipts,
+                payload_lens: &merged_payload_lens,
+            },
+            |id| {
+                if old_payload_lens.contains_key(id) {
+                    let src = media::payload_file_path(&old_gen_dir, id)?;
+                    Ok(media::PayloadData::CopyFile(src))
+                } else {
+                    let payload_opt: Option<Vec<u8>> = self
+                        .db
+                        .query_row("SELECT payload FROM relay WHERE mail_id=?1", [id], |r| {
+                            r.get(0)
+                        })
+                        .optional()
+                        .map_err(|e| media::MediaError::Invalid(e.to_string()))?
+                        .flatten();
+                    let bytes = payload_opt
+                        .ok_or_else(|| media::MediaError::Invalid("missing relay payload".into()))?;
+                    Ok(media::PayloadData::Owned(bytes))
+                }
+            },
             true,
             || false,
             clock_trusted.then_some(now),
             Some(effective_budget),
         )?;
+        // Immediately advance the rollback watermark so inserting a cloned older drive right after sync is blocked.
+        self.remember_volume_meta(&commit, &old_config, &old_config_bytes)?;
         let tx = self.db.unchecked_transaction()?;
-        for row in &merged.index {
+        for row in &merged_index {
             if row["role"] != "CARRY" {
                 continue;
             }
@@ -3899,6 +4491,250 @@ mod rc1_regression_tests {
         let s_relay = core.sync_volume_detailed(&core_acct, core_usb.path(), now + 30)?;
         assert_eq!(s_relay.sent, 1);
         assert!(media::recover(core_usb.path())?.snapshot.payloads.contains_key(&hdr.mail_id));
+        Ok(())
+    }
+
+    #[test]
+    fn v102_h_usb_1_evidence_tombstones_do_not_exhaust_cold_limit() -> anyhow::Result<()> {
+        let now = 1_760_000_000u64;
+        let ttl = now + 7 * 86400;
+
+        let na = Node::memory()?;
+        let sa = na.create_account("a", "alice", "StrongPass#2026")?;
+        let id_a = na.create_identity_with_seed(&sa, "Alice")?;
+        let sk_a = signing_key_for(&na, &sa, &id_a.pk_fp)?;
+
+        let nb = Node::memory()?;
+        let sb = nb.create_account("b", "bob", "StrongPass#2026")?;
+        let id_b = nb.create_identity_with_seed(&sb, "Bob")?;
+        na.import_identity(&id_b)?;
+        nb.import_identity(&id_a)?;
+
+        let usb = tempfile::tempdir()?;
+        let mut bound = vec![id_a.pk_fp.clone(), id_b.pk_fp.clone()];
+        bound.sort();
+        let cfg = UsbConfig::signed(
+            &ed25519_dalek::SigningKey::from_bytes(&[81; 32]),
+            "FIREFLY_NODE",
+            1,
+            bound,
+        )?;
+        media::publish(
+            usb.path(),
+            None,
+            Some(&serde_jcs::to_vec(&cfg)?),
+            &Snapshot::default(),
+            true,
+            || true,
+        )?;
+
+        // 8 completed mails -> all turn into EVIDENCE with full signed receipts.
+        for k in 0..8u64 {
+            let body = protocol::Body {
+                subject: format!("hist-{k}"),
+                body_markdown: format!("completed #{k}"),
+                reply_to_id: None,
+                tags: vec![],
+                attachments: vec![],
+            };
+            let (h, p) = protocol::create_mail(&id_a, &sk_a, &[id_b.clone()], &body, now + k, ttl, "NORMAL")?;
+            na.compose(&sa, &h, &p, &body, now + k)?;
+        }
+        na.sync_volume_detailed(&sa, usb.path(), now + 100)?;
+        nb.sync_volume_detailed(&sb, usb.path(), now + 200)?;
+        na.sync_volume_detailed(&sa, usb.path(), now + 300)?;
+
+        // 1 new URGENT CARRY mail.
+        let urgent_body = protocol::Body {
+            subject: "SOS".into(),
+            body_markdown: "urgent carry".into(),
+            reply_to_id: None,
+            tags: vec![],
+            attachments: vec![],
+        };
+        let (uh, up) = protocol::create_mail(&id_a, &sk_a, &[id_b.clone()], &urgent_body, now + 400, ttl, "URGENT")?;
+        na.compose(&sa, &uh, &up, &urgent_body, now + 400)?;
+        na.sync_volume_detailed(&sa, usb.path(), now + 500)?;
+
+        // Fresh core node with strict cold_limit = 1 must STILL admit the URGENT CARRY and archive all 8 EVIDENCE with 0 rejections!
+        let ne = Node::memory()?;
+        let se = ne.create_account("e", "core_e", "StrongPass#2026")?;
+        ne.set_node_role(&se, "CORE_NODE")?;
+        let mut pol = ne.admin_policy(&se)?;
+        pol.cold_limit = 1;
+        ne.save_policy(&se, &pol)?;
+
+        let sum = ne.sync_volume_detailed(&se, usb.path(), now + 600)?;
+        assert!(sum.rejected_summary.is_empty(), "unexpected rejections: {}", sum.rejected_summary);
+        let urgent_has_payload: bool = ne.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM relay WHERE mail_id=?1 AND payload IS NOT NULL AND completed=0)",
+            [&uh.mail_id],
+            |r| r.get(0),
+        )?;
+        assert!(urgent_has_payload);
+        let completed_ev: u64 = ne.db.query_row(
+            "SELECT count(*) FROM relay WHERE completed=1 AND payload IS NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(completed_ev, 8);
+        Ok(())
+    }
+
+    #[test]
+    fn v102_m_usb_2_sync_advances_rollback_watermark_immediately() -> anyhow::Result<()> {
+        let now = 1_760_000_000u64;
+        let node = Node::memory()?;
+        let acct = node.create_account("a", "alice", "StrongPass#2026")?;
+        let id = node.create_identity_with_seed(&acct, "Alice")?;
+
+        let real_usb = tempfile::tempdir()?;
+        let cfg = UsbConfig::signed(
+            &ed25519_dalek::SigningKey::from_bytes(&[82; 32]),
+            "FIREFLY_NODE",
+            1,
+            vec![id.pk_fp],
+        )?;
+        media::publish(
+            real_usb.path(),
+            None,
+            Some(&serde_jcs::to_vec(&cfg)?),
+            &Snapshot::default(),
+            true,
+            || true,
+        )?;
+        let s1 = node.sync_volume_detailed(&acct, real_usb.path(), now)?;
+        assert_eq!(s1.generation, 2);
+
+        // Clone gen=2 before syncing to gen=3.
+        let clone_usb = tempfile::tempdir()?;
+        fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
+            std::fs::create_dir_all(dst)?;
+            for entry in std::fs::read_dir(src)? {
+                let entry = entry?;
+                let to = dst.join(entry.file_name());
+                if entry.file_type()?.is_dir() {
+                    copy_tree(&entry.path(), &to)?;
+                } else if entry.file_type()?.is_file() {
+                    std::fs::copy(entry.path(), to)?;
+                }
+            }
+            Ok(())
+        }
+        copy_tree(real_usb.path(), clone_usb.path())?;
+
+        // Sync real_usb to gen=3 (WITHOUT calling usb_inspect afterwards).
+        let s2 = node.sync_volume_detailed(&acct, real_usb.path(), now + 10)?;
+        assert_eq!(s2.generation, 3);
+
+        // Immediately presenting the gen=2 clone MUST be rejected as rollback/fork!
+        let replay = node.sync_volume_detailed(&acct, clone_usb.path(), now + 20);
+        assert!(replay.is_err(), "cloned older generation must be rejected immediately after sync");
+        Ok(())
+    }
+
+    #[test]
+    fn v102_m_usb_3_public_eviction_and_legacy_public_evidence_no_phantom_count() -> anyhow::Result<()> {
+        let now = 1_760_000_000u64;
+        let ttl = now + 7 * 86400;
+
+        let n1 = Node::memory()?;
+        let s1 = n1.create_account("c1", "c1", "StrongPass#2026")?;
+        n1.set_node_role(&s1, "CORE_NODE")?;
+        let id1 = n1.create_identity_with_seed(&s1, "Core1")?;
+        let sk1 = signing_key_for(&n1, &s1, &id1.pk_fp)?;
+
+        let n2 = Node::memory()?;
+        let s2 = n2.create_account("c2", "c2", "StrongPass#2026")?;
+        n2.set_node_role(&s2, "CORE_NODE")?;
+        let id2 = n2.create_identity_with_seed(&s2, "Core2")?;
+        n1.import_identity(&id2)?;
+
+        // 1. Legacy payloadless PUBLIC EVIDENCE in a snapshot must NOT produce phantom public_accepted or public_arrivals.
+        let pub_body = protocol::Body {
+            subject: "公共通知".into(),
+            body_markdown: "测试内容".into(),
+            reply_to_id: None,
+            tags: vec![],
+            attachments: vec![],
+        };
+        let (ph, ppl) = protocol::create_mail(&id1, &sk1, &[], &pub_body, now, ttl, "NORMAL")?;
+        let mut legacy_snap = Snapshot::default();
+        legacy_snap.users.push(serde_json::to_value(&id1)?);
+        legacy_snap.index.push(serde_json::json!({"role":"EVIDENCE","header":ph}));
+        let rep_ev = n2.import_snapshot(&legacy_snap, true, now + 5)?;
+        assert_eq!(rep_ev.public_accepted, 0);
+        assert!(n2.public_mail(now + 5)?.is_empty());
+
+        // When the real PUBLIC CARRY arrives later, it IS counted and visible!
+        let mut full_snap = Snapshot::default();
+        full_snap.users.push(serde_json::to_value(&id1)?);
+        full_snap.index.push(serde_json::json!({"role":"CARRY","header":ph}));
+        full_snap.payloads.insert(ph.mail_id.clone(), ppl);
+        let rep_full = n2.import_snapshot(&full_snap, true, now + 10)?;
+        assert_eq!(rep_full.public_accepted, 1);
+        assert_eq!(n2.public_mail(now + 10)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn v102_orphan_cleanup_expired_skip_and_report_trim() -> anyhow::Result<()> {
+        let now = 1_760_000_000u64;
+        let node = Node::memory()?;
+        let acct = node.create_account("a", "alice", "StrongPass#2026")?;
+        let id = node.create_identity_with_seed(&acct, "Alice")?;
+        let sk = signing_key_for(&node, &acct, &id.pk_fp)?;
+
+        // 1. Orphan cleanup on successful publish.
+        let usb = tempfile::tempdir()?;
+        let cfg = UsbConfig::signed(
+            &ed25519_dalek::SigningKey::from_bytes(&[83; 32]),
+            "FIREFLY_NODE",
+            1,
+            vec![id.pk_fp.clone()],
+        )?;
+        media::publish(
+            usb.path(),
+            None,
+            Some(&serde_jcs::to_vec(&cfg)?),
+            &Snapshot::default(),
+            true,
+            || true,
+        )?;
+        std::fs::create_dir_all(usb.path().join(".staging/payloads"))?;
+        std::fs::write(usb.path().join(".staging/leftover.bin"), vec![1u8; 4096])?;
+        std::fs::write(usb.path().join(".orphan-12345-.firefly-ready"), b"old")?;
+        let sum = node.sync_volume_detailed(&acct, usb.path(), now)?;
+        assert_eq!(sum.generation, 2);
+        let has_orphan = std::fs::read_dir(usb.path())?
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with(".orphan-"));
+        assert!(!has_orphan, "all .orphan-* remnants must be cleaned up after verified publish");
+
+        // 2. Expired snapshot entries are counted in expired_skipped, NOT rejected["信封校验"].
+        let body = protocol::Body {
+            subject: "old".into(),
+            body_markdown: "expired".into(),
+            reply_to_id: None,
+            tags: vec![],
+            attachments: vec![],
+        };
+        let (eh, ep) = protocol::create_mail(&id, &sk, &[], &body, now - 5 * 86400, now - 2 * 86400, "NORMAL")?;
+        let mut exp_snap = Snapshot::default();
+        exp_snap.users.push(serde_json::to_value(&id)?);
+        exp_snap.index.push(serde_json::json!({"role":"CARRY","header":eh}));
+        exp_snap.payloads.insert(eh.mail_id, ep);
+        let rep = node.import_snapshot(&exp_snap, true, now)?;
+        assert_eq!(rep.expired_skipped, 1);
+        assert!(rep.rejected.is_empty(), "expired mail must not pollute rejected map: {:?}", rep.rejected);
+
+        // 3. gc() trims desktop_reports to latest 500 per account.
+        for k in 0..550u64 {
+            node.save_report(&acct, now + k, &format!("report-{k}"))?;
+        }
+        node.gc(now + 1000, true)?;
+        let total_reports: u64 = node.db.query_row("SELECT count(*) FROM desktop_reports", [], |r| r.get(0))?;
+        assert_eq!(total_reports, 500);
         Ok(())
     }
 }
